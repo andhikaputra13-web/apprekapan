@@ -1008,6 +1008,7 @@
       opacity: 0;
       transition: .28s ease;
       font-size: 13px;
+      pointer-events: none;
     }
 
     .toast.show {
@@ -1376,11 +1377,15 @@
         left: 0;
         transform: translateX(-105%);
         width: 268px;
-        transition: .25s ease;
+        transition: transform .25s ease, visibility .25s ease;
+        visibility: hidden;
+        pointer-events: none;
       }
 
       .sidebar.open {
         transform: translateX(0);
+        visibility: visible;
+        pointer-events: auto;
       }
 
       .overlay {
@@ -1388,10 +1393,12 @@
         inset: 0;
         background: rgba(15, 23, 42, .42);
         z-index: 19;
+        pointer-events: none;
       }
 
       .overlay.open {
         display: block;
+        pointer-events: auto;
       }
 
       .menu-btn {
@@ -4184,15 +4191,20 @@
       .top-actions {
         grid-column: 1 / -1;
         width: 100%;
-        display: grid;
-        grid-template-columns: minmax(0, 1fr) 38px 38px 40px 40px;
+        display: flex;
+        flex-wrap: nowrap;
         gap: 7px;
         align-items: center;
       }
 
+      .top-actions > * {
+        flex: 0 0 auto;
+      }
+
       .top-actions .store-select {
         order: -1;
-        width: 100%;
+        flex: 1 1 auto;
+        width: auto;
         min-width: 0;
         max-width: none;
         height: 40px;
@@ -5256,9 +5268,8 @@
       color: var(--green, #16a34a);
     }
 
-    .content {
-      will-change: transform;
-      transition: transform .25s cubic-bezier(0.16, 1, 0.3, 1);
+    .content.ptr-settling {
+      transition: transform .22s cubic-bezier(0.16, 1, 0.3, 1);
     }
 
     .content.ptr-pulling {
@@ -5987,6 +5998,8 @@
       const BALANCE_VISIBILITY_KEY = 'rekapTokoBalanceHidden_v1';
       const DASHBOARD_RECAP_VISIBILITY_KEY = 'rekapTokoDashboardRecapVisibility_v1';
       const THEME_KEY = 'rekapTokoTheme_v1';
+      const SELECTED_STORE_KEY = 'rekapTokoSelectedStore_v1';
+      const ACTIVE_VIEW_KEY = 'rekapTokoActiveView_v1';
       const ALLOW_PUBLIC_SIGNUP = false;
       const state = { stores: [], deletedStores: [], transactions: [], inventory: [], eventMaterialCatalog: [], inventoryDaily: [], events: [], employees: [], payrollDaily: [], payrollAdvances: [], payrollMonthlyPayments: [], profiles: [], deletedItems: [], auditLogs: [], profile: null, updatedAt: null };
       const DEFAULT_STORES = ['Chickumbar Blok M', 'Susu Sore', 'Hi Fruit', 'Ngayamin', 'Chickumbar Barito'];
@@ -6044,10 +6057,13 @@
       function refreshStoresList() {
         const localList = getCustomStores();
         const stateList = (Array.isArray(state?.stores))
-          ? state.stores.map(s => typeof s === 'string' ? s : s.name).filter(Boolean)
+          ? state.stores.map(s => typeof s === 'string' ? s : s?.name).filter(Boolean)
+          : [];
+        const inventoryStores = (Array.isArray(state?.inventory))
+          ? state.inventory.map(i => i?.store).filter(s => s && typeof s === 'string' && s !== 'EVENT')
           : [];
         const deleted = getDeletedStores();
-        const combined = [...new Set([...DEFAULT_STORES, ...stateList, ...localList])]
+        const combined = [...new Set([...DEFAULT_STORES, ...stateList, ...localList, ...inventoryStores])]
           .filter(name => !deleted.includes(name));
         STORES = combined;
         return STORES;
@@ -6357,12 +6373,42 @@ END $$;
 
 NOTIFY pgrst, 'reload schema';`;
 
-      let activeView = 'dashboard';
+      function readSavedActiveView() {
+        try {
+          const saved = localStorage.getItem(ACTIVE_VIEW_KEY);
+          if (['dashboard', 'inventory', 'warehouse', 'materials', 'settings'].includes(saved)) return saved;
+        } catch (_) {}
+        return 'dashboard';
+      }
+      function saveActiveView(view) {
+        try { localStorage.setItem(ACTIVE_VIEW_KEY, view); } catch (_) {}
+      }
+      function readSavedGlobalStore() {
+        try {
+          const saved = localStorage.getItem(SELECTED_STORE_KEY);
+          if (saved && typeof saved === 'string' && saved.trim()) return saved.trim();
+        } catch (_) {}
+        return 'all';
+      }
+      function saveSelectedGlobalStore(store) {
+        const val = (store && typeof store === 'string' && store.trim()) ? store.trim() : 'all';
+        selectedGlobalStore = val;
+        try { localStorage.setItem(SELECTED_STORE_KEY, val); } catch (_) {}
+        return val;
+      }
+
+      let activeView = readSavedActiveView();
       let activeEventTab = 'transactions';
       let eventListMode = 'active';
       let activePayrollTab = 'employees';
-      let selectedGlobalStore = 'all';
+      let selectedGlobalStore = readSavedGlobalStore();
       let selectedDashboardDate = 'realtime';
+      let cloudInitialSyncCompleted = false;
+      let appInitializedForUserId = null;
+      let isUserInteractingTouch = false;
+      let lastTouchEndTime = 0;
+      let lastHiddenTimestamp = 0;
+      let suppressClickUntil = 0;
       let balanceHidden = localStorage.getItem(BALANCE_VISIBILITY_KEY) === '1';
       let dashboardRecapVisibility = (() => { try { return { daily: true, monthly: true, ...JSON.parse(localStorage.getItem(DASHBOARD_RECAP_VISIBILITY_KEY) || '{}') } } catch (_) { return { daily: true, monthly: true } } })();
       let db = null;
@@ -6436,6 +6482,31 @@ NOTIFY pgrst, 'reload schema';`;
       const archivedEvents = () => state.events.filter(item => !!item.archivedAt);
       const isArchivedEvent = id => !!eventById(id)?.archivedAt;
       const eventName = id => id ? (eventById(id)?.name || 'Event tidak ditemukan') : 'Non-Event';
+
+      function currentGlobalStore() {
+        if (isEmployee()) return employeeBranch();
+        if (!state.profile) return selectedGlobalStore || 'all';
+        if (!canViewAll()) return '';
+        const deleted = getDeletedStores();
+        if (selectedGlobalStore && selectedGlobalStore !== 'all' && deleted.includes(selectedGlobalStore)) {
+          return saveSelectedGlobalStore('all');
+        }
+        if (isOwner()) {
+          const allowed = ownerBranches();
+          if (selectedGlobalStore && selectedGlobalStore !== 'all' && !allowed.includes(selectedGlobalStore)) {
+            if (cloudInitialSyncCompleted && !dataLoading) {
+              return saveSelectedGlobalStore('all');
+            }
+          }
+        } else if (isAdmin()) {
+          if (selectedGlobalStore && selectedGlobalStore !== 'all' && !STORES.includes(selectedGlobalStore)) {
+            if (cloudInitialSyncCompleted && !dataLoading) {
+              return saveSelectedGlobalStore('all');
+            }
+          }
+        }
+        return selectedGlobalStore || 'all';
+      }
 
       function durableScopeKey() {
         const project = (currentConfig?.url || DEFAULT_SUPABASE_URL || '').replace(/\/$/, '');
@@ -6703,6 +6774,7 @@ NOTIFY pgrst, 'reload schema';`;
           if (!snapshot?.data) return false;
           if (!force && hasLocalOperationalData()) return false;
           LOCAL_SNAPSHOT_FIELDS.forEach(key => { if (Object.prototype.hasOwnProperty.call(snapshot.data, key)) state[key] = snapshot.data[key]; });
+          refreshStoresList();
           if (render) {
             applyRoleUI(); refreshEventSelects(); renderAll();
             const syncText = el('lastSyncText'); if (syncText) syncText.textContent = `Lokal ${new Intl.DateTimeFormat('id-ID', { timeZone: 'Asia/Jakarta', hour: '2-digit', minute: '2-digit' }).format(new Date(snapshot.savedAt))}`;
@@ -6735,7 +6807,8 @@ NOTIFY pgrst, 'reload schema';`;
       }
 
       function initStaticUI() {
-        [el('globalStore'), el('inventoryStoreFilter'), el('materialsStoreFilter')].filter(Boolean).forEach(s => populateStoreSelect(s, true));
+        const initialStore = currentGlobalStore();
+        [el('globalStore'), el('inventoryStoreFilter'), el('materialsStoreFilter')].filter(Boolean).forEach(s => populateStoreSelect(s, true, STORES, initialStore));
         [el('inventoryStore')].filter(Boolean).forEach(s => populateStoreSelect(s, false));
         if (el('inventoryDateFilter')) el('inventoryDateFilter').value = todayISO();
         if (el('warehouseDateFilter')) el('warehouseDateFilter').value = todayISO();
@@ -6755,16 +6828,39 @@ NOTIFY pgrst, 'reload schema';`;
         try {
           if (!window.supabase?.createClient) throw new Error('Library Supabase gagal dimuat. Periksa koneksi internet.');
           db = window.supabase.createClient(currentConfig.url, currentConfig.key, { auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true } });
-          db.auth.onAuthStateChange((event, session) => setTimeout(() => handleAuthState(event, session), 0));
           const { data, error } = await db.auth.getSession(); if (error) throw error;
           updateProjectLabels();
           if (data.session) await showApp(data.session); else showAuth();
+          db.auth.onAuthStateChange((event, session) => setTimeout(() => handleAuthState(event, session), 0));
         } catch (error) { showSetup(friendlyError(error)); }
       }
 
       async function handleAuthState(event, session) {
-        if (event === 'SIGNED_OUT' || !session) { stopCloudRefresh(); currentSession = null; state.transactions = []; state.inventory = []; state.events = []; state.employees = []; state.payrollDaily = []; state.payrollAdvances = []; state.payrollMonthlyPayments = []; state.profiles = []; state.deletedItems = []; state.auditLogs = []; state.profile = null; renderAll(); updatePendingSyncUI().catch(() => { }); if (forceSetupScreen) { forceSetupScreen = false; showSetup(); } else showAuth(); return; }
-        if (event === 'SIGNED_IN' || event === 'INITIAL_SESSION' || event === 'TOKEN_REFRESHED') await showApp(session);
+        if (event === 'SIGNED_OUT' || !session) {
+          stopCloudRefresh();
+          currentSession = null;
+          appInitializedForUserId = null;
+          cloudInitialSyncCompleted = false;
+          state.transactions = []; state.inventory = []; state.events = []; state.employees = [];
+          state.payrollDaily = []; state.payrollAdvances = []; state.payrollMonthlyPayments = [];
+          state.profiles = []; state.deletedItems = []; state.auditLogs = []; state.profile = null;
+          renderAll();
+          updatePendingSyncUI().catch(() => { });
+          if (forceSetupScreen) { forceSetupScreen = false; showSetup(); } else showAuth();
+          return;
+        }
+        // Jangan pernah reset tampilan, tutup modal closing, atau timpa state saat token di-refresh atau tab kembali aktif
+        if (event === 'TOKEN_REFRESHED' || event === 'USER_UPDATED') {
+          currentSession = session;
+          return;
+        }
+        if (event === 'SIGNED_IN' || event === 'INITIAL_SESSION') {
+          if (appInitializedForUserId === session.user?.id && el('appShell') && !el('appShell').hidden) {
+            currentSession = session;
+            return;
+          }
+          await showApp(session);
+        }
       }
 
       function showSetup(message = '') { forceResetScrollState({ closeModals: true, closeSidebarToo: true, restore: true }); el('appShell').hidden = true; el('authScreen').hidden = true; el('setupScreen').hidden = false; el('loadingCover').hidden = true; const config = currentConfig || getSavedConfig(); if (config) { el('setupUrl').value = config.url || ''; el('setupKey').value = config.key || ''; } setGateMessage(el('setupError'), message, 'error'); }
@@ -6772,9 +6868,14 @@ NOTIFY pgrst, 'reload schema';`;
 
       async function showApp(session) {
         try {
-          forceResetScrollState({ closeModals: true, closeSidebarToo: true, restore: true });
+          const isFreshBoot = appInitializedForUserId !== session.user?.id || el('appShell')?.hidden;
+          if (isFreshBoot) {
+            forceResetScrollState({ closeModals: true, closeSidebarToo: true, restore: true });
+          }
           currentSession = session;
+          appInitializedForUserId = session.user?.id || null;
           await restoreLocalSnapshot({ render: false, force: true });
+          refreshStoresList();
           try { await loadCurrentProfile(session.user); }
           catch (error) {
             if (!state.profile) throw error;
@@ -6783,6 +6884,7 @@ NOTIFY pgrst, 'reload schema';`;
           if (el('setupScreen')) el('setupScreen').hidden = true;
           if (el('authScreen')) el('authScreen').hidden = true;
           if (el('appShell')) el('appShell').hidden = false;
+          switchView(activeView, { preserveSidebar: true });
           if (el('userEmail')) el('userEmail').textContent = session.user?.email || 'Pengguna';
           if (el('sidebarUserEmail')) el('sidebarUserEmail').textContent = session.user?.email || 'Pengguna';
           if (el('settingsUserEmail')) el('settingsUserEmail').textContent = session.user?.email || '-';
@@ -6862,17 +6964,23 @@ NOTIFY pgrst, 'reload schema';`;
         if (el('userEmail')) el('userEmail').textContent = currentSession?.user?.email || 'Pengguna';
         if (el('sidebarUserEmail')) el('sidebarUserEmail').textContent = currentSession?.user?.email || 'Pengguna';
         applyStoreAccessUI();
+        if (currentSession && state.profile && !canRestoreView(activeView)) {
+          switchView(isEmployee() ? 'inventory' : 'dashboard', { preserveSidebar: true });
+        }
       }
 
       function applyStoreAccessUI() {
         const admin = isAdmin();
         const owner = isOwner();
+        const hideHeaderStoreControls = activeView === 'settings';
 
         if (admin) {
-          if (el('globalStore')) { el('globalStore').hidden = false; el('globalStore').disabled = false; populateStoreSelect(el('globalStore'), true); }
-          if (el('inventoryStoreFilter')) { el('inventoryStoreFilter').disabled = false; populateStoreSelect(el('inventoryStoreFilter'), true); }
-          if (el('materialsStoreFilter')) { el('materialsStoreFilter').disabled = false; populateStoreSelect(el('materialsStoreFilter'), true); }
-          if (el('inventoryStore')) { el('inventoryStore').disabled = false; populateStoreSelect(el('inventoryStore'), false); }
+          const desiredStore = currentGlobalStore();
+          if (el('globalStore')) { el('globalStore').hidden = hideHeaderStoreControls; el('globalStore').disabled = false; populateStoreSelect(el('globalStore'), true, STORES, desiredStore); }
+          if (el('headerAddStoreBtn')) el('headerAddStoreBtn').hidden = hideHeaderStoreControls;
+          if (el('inventoryStoreFilter')) { el('inventoryStoreFilter').disabled = false; populateStoreSelect(el('inventoryStoreFilter'), true, STORES, desiredStore); }
+          if (el('materialsStoreFilter')) { el('materialsStoreFilter').disabled = false; populateStoreSelect(el('materialsStoreFilter'), true, STORES, desiredStore); }
+          if (el('inventoryStore')) { el('inventoryStore').disabled = false; populateStoreSelect(el('inventoryStore'), false, STORES); }
           if (el('addInventoryBtn')) { el('addInventoryBtn').hidden = false; el('addInventoryBtn').disabled = false; }
           if (el('closeDailyRecapBtn')) el('closeDailyRecapBtn').hidden = false;
           if (el('closeWarehouseDailyRecapBtn')) el('closeWarehouseDailyRecapBtn').hidden = false;
@@ -6889,11 +6997,13 @@ NOTIFY pgrst, 'reload schema';`;
 
         if (owner) {
           const stores = ownerBranches();
+          const desiredStore = currentGlobalStore();
           if (el('globalStore')) {
-            el('globalStore').innerHTML = ['all', ...stores].map(s => `<option value="${escapeHtml(s)}">${s === 'all' ? 'Semua Toko' : escapeHtml(s)}</option>`).join('');
-            el('globalStore').hidden = false;
-            el('globalStore').disabled = stores.length <= 1;
+            populateStoreSelect(el('globalStore'), true, stores, desiredStore);
+            el('globalStore').hidden = hideHeaderStoreControls;
+            el('globalStore').disabled = stores.length === 0;
           }
+          if (el('headerAddStoreBtn')) el('headerAddStoreBtn').hidden = hideHeaderStoreControls;
           if (el('addInventoryBtn')) { el('addInventoryBtn').hidden = true; el('addInventoryBtn').disabled = true; }
           if (el('closeDailyRecapBtn')) el('closeDailyRecapBtn').hidden = true;
           if (el('closeWarehouseDailyRecapBtn')) el('closeWarehouseDailyRecapBtn').hidden = true;
@@ -6919,10 +7029,16 @@ NOTIFY pgrst, 'reload schema';`;
 
         const branch = employeeBranch();
         if (el('globalStore')) {
-          el('globalStore').innerHTML = branch ? `<option value="${escapeHtml(branch)}">${escapeHtml(branch)}</option>` : '<option value="">Toko belum ditetapkan</option>';
+          const expectedText = branch || 'Toko belum ditetapkan';
+          const expectedVal = branch || '';
+          const curOpt = el('globalStore').options[0];
+          if (el('globalStore').options.length !== 1 || curOpt?.value !== expectedVal || curOpt?.textContent !== expectedText) {
+            el('globalStore').innerHTML = branch ? `<option value="${escapeHtml(branch)}">${escapeHtml(branch)}</option>` : '<option value="">Toko belum ditetapkan</option>';
+          }
           el('globalStore').disabled = true;
-          el('globalStore').hidden = false;
+          el('globalStore').hidden = true;
         }
+        if (el('headerAddStoreBtn')) el('headerAddStoreBtn').hidden = true;
         if (el('inventoryStoreFilter')) {
           el('inventoryStoreFilter').innerHTML = branch ? `<option value="${escapeHtml(branch)}">${escapeHtml(branch)}</option>` : '<option value="">Toko belum ditetapkan</option>';
           el('inventoryStoreFilter').disabled = true;
@@ -7018,14 +7134,53 @@ NOTIFY pgrst, 'reload schema';`;
       async function handleLogin(event) { event.preventDefault(); const button = el('loginBtn'); setGateMessage(el('authMessage'), '', 'error'); const validation = validateFormFields(el('loginForm'), { notify: false }); if (!validation.valid) return setGateMessage(el('authMessage'), `Lengkapi ${validation.labels.join(', ')} terlebih dahulu.`, 'error'); setButtonBusy(button, true, 'Memproses…'); try { const { error } = await db.auth.signInWithPassword({ email: el('authEmail').value.trim(), password: el('authPassword').value }); if (error) throw error; } catch (error) { setGateMessage(el('authMessage'), friendlyError(error), 'error'); } finally { setButtonBusy(button, false); } }
       async function handleSignup() { setGateMessage(el('authMessage'), '', 'error'); const validation = validateFormFields(el('loginForm'), { notify: false }); if (!validation.valid) return setGateMessage(el('authMessage'), `Lengkapi ${validation.labels.join(', ')} terlebih dahulu.`, 'error'); const email = el('authEmail').value.trim(); const password = el('authPassword').value; const button = el('signupBtn'); setButtonBusy(button, true, 'Membuat akun…'); try { const { data, error } = await db.auth.signUp({ email, password }); if (error) throw error; setGateMessage(el('authMessage'), data.session ? 'Akun berhasil dibuat dan Anda sudah masuk.' : 'Akun berhasil dibuat. Periksa email untuk konfirmasi.', 'success'); } catch (error) { setGateMessage(el('authMessage'), friendlyError(error), 'error'); } finally { setButtonBusy(button, false); } }
 
-      function populateStoreSelect(select, includeAll = false, stores = STORES) {
+      function populateStoreSelect(select, includeAll = false, stores = STORES, preferredValue = undefined) {
         if (!select) return;
-        const old = select.value;
-        const placeholder = select.dataset.placeholder ? `<option value="" disabled>${escapeHtml(select.dataset.placeholder)}</option>` : '';
-        select.innerHTML = placeholder + `${includeAll ? '<option value="all">Semua Toko</option>' : ''}` + stores.map(store => `<option value="${escapeHtml(store)}">${escapeHtml(store)}</option>`).join('');
-        if ([...select.options].some(option => option.value === old)) select.value = old;
-        else if (placeholder) select.value = '';
-        else if (select.options.length) select.selectedIndex = 0;
+        const desired = preferredValue !== undefined ? preferredValue : select.value;
+        const effectiveStores = [...stores];
+        if (
+          (select.id === 'globalStore' || select.id === 'inventoryStoreFilter' || select.id === 'materialsStoreFilter') &&
+          desired && desired !== 'all' &&
+          !effectiveStores.includes(desired) &&
+          !getDeletedStores().includes(desired) &&
+          (!cloudInitialSyncCompleted || dataLoading)
+        ) {
+          effectiveStores.push(desired);
+        }
+
+        const expectedOptions = [];
+        if (select.dataset.placeholder) {
+          expectedOptions.push({ value: '', text: select.dataset.placeholder, disabled: true });
+        }
+        if (includeAll) {
+          expectedOptions.push({ value: 'all', text: 'Semua Toko', disabled: false });
+        }
+        effectiveStores.forEach(store => {
+          expectedOptions.push({ value: store, text: store, disabled: false });
+        });
+
+        const currentOptions = [...select.options];
+        const sameOptions =
+          currentOptions.length === expectedOptions.length &&
+          currentOptions.every((opt, idx) =>
+            opt.value === expectedOptions[idx].value &&
+            opt.textContent === expectedOptions[idx].text &&
+            Boolean(opt.disabled) === Boolean(expectedOptions[idx].disabled)
+          );
+
+        if (!sameOptions) {
+          select.innerHTML = expectedOptions
+            .map(opt => `<option value="${escapeHtml(opt.value)}"${opt.disabled ? ' disabled' : ''}>${escapeHtml(opt.text)}</option>`)
+            .join('');
+        }
+
+        if ([...select.options].some(option => option.value === desired)) {
+          if (select.value !== desired) select.value = desired;
+        } else if (select.dataset.placeholder) {
+          if (select.value !== '') select.value = '';
+        } else if (select.options.length) {
+          if (select.selectedIndex !== 0) select.selectedIndex = 0;
+        }
       }
       function populateEventSelect(select, { includeAll = false, includeNone = true, includeArchived = false } = {}) {
         if (!select) return;
@@ -7062,8 +7217,64 @@ NOTIFY pgrst, 'reload schema';`;
       }
 
       // ==========================================================================
-      // Pull to Refresh Implementation
+      // Pull to Refresh & Global Anti-Ghost-Touch Protection
       // ==========================================================================
+      function initTouchProtection() {
+        let gestureStartX = 0;
+        let gestureStartY = 0;
+        let gestureMaxMove = 0;
+
+        window.addEventListener('touchstart', e => {
+          isUserInteractingTouch = true;
+          const t = e.touches && e.touches[0];
+          if (t) {
+            gestureStartX = t.clientX;
+            gestureStartY = t.clientY;
+            gestureMaxMove = 0;
+          }
+        }, { passive: true });
+
+        window.addEventListener('touchmove', e => {
+          const t = e.touches && e.touches[0];
+          if (!t) return;
+          const dx = Math.abs(t.clientX - gestureStartX);
+          const dy = Math.abs(t.clientY - gestureStartY);
+          const dist = Math.max(dx, dy);
+          if (dist > gestureMaxMove) gestureMaxMove = dist;
+        }, { passive: true });
+
+        const finishTouch = () => {
+          isUserInteractingTouch = false;
+          lastTouchEndTime = Date.now();
+          if (gestureMaxMove > 14) {
+            suppressClickUntil = Math.max(suppressClickUntil, Date.now() + 260);
+          }
+          gestureMaxMove = 0;
+        };
+
+        window.addEventListener('touchend', finishTouch, { passive: true });
+        window.addEventListener('touchcancel', finishTouch, { passive: true });
+
+        // Prevent accidental click-through right after pull-to-refresh or drag scroll
+        window.addEventListener('click', e => {
+          if (Date.now() < suppressClickUntil) {
+            const navOrGo = e.target?.closest?.('[data-go], #nav button[data-view]');
+            if (navOrGo) {
+              e.preventDefault();
+              e.stopPropagation();
+            }
+          }
+        }, true);
+
+        // Prevent number inputs inside closing/material forms from mutating values on scroll wheel
+        document.addEventListener('wheel', e => {
+          const target = e.target;
+          if (target?.tagName === 'INPUT' && target.type === 'number' && document.activeElement === target) {
+            target.blur();
+          }
+        }, { passive: true });
+      }
+
       function initPullToRefresh() {
         const indicator = el('ptrIndicator');
         const arrow = el('ptrArrowIcon');
@@ -7079,7 +7290,8 @@ NOTIFY pgrst, 'reload schema';`;
         let isTouching = false;
         let isPulling = false;
         let isRefreshing = false;
-        const threshold = 65;
+        const deadzone = 26;
+        const threshold = 72;
         const maxPull = 120;
 
         function getScrollTop() {
@@ -7094,13 +7306,19 @@ NOTIFY pgrst, 'reload schema';`;
           return !!el('sidebar')?.classList.contains('open');
         }
 
+        function isFormControlFocused() {
+          const active = document.activeElement;
+          return !!(active && (active.tagName === 'INPUT' || active.tagName === 'SELECT' || active.tagName === 'TEXTAREA'));
+        }
+
         function onTouchStart(e) {
           if (isRefreshing) return;
+          if (el('appShell')?.hidden) return;
           const touch = e.touches ? e.touches[0] : e;
           if (e.touches && e.touches.length > 1) return;
-          if (isModalOpen() || isSidebarOpen()) return;
-          if (e.target && e.target.closest && e.target.closest('button, input, select, textarea, a, .modal, .sidebar, .store-select')) return;
-          if (getScrollTop() > 3) return;
+          if (isModalOpen() || isSidebarOpen() || isFormControlFocused()) return;
+          if (e.target && e.target.closest && e.target.closest('button, input, select, textarea, a, label, .modal, .sidebar, .topbar, .store-select, .table-wrap, .filters, .date-slicer, [data-go]')) return;
+          if (getScrollTop() > 0) return;
 
           startY = touch.clientY;
           startX = touch.clientX;
@@ -7110,7 +7328,7 @@ NOTIFY pgrst, 'reload schema';`;
 
         function onTouchMove(e) {
           if (!isTouching || isRefreshing) return;
-          if (getScrollTop() > 3) {
+          if (getScrollTop() > 0 || isModalOpen() || isSidebarOpen()) {
             if (isPulling) resetPtr();
             isTouching = false;
             return;
@@ -7122,25 +7340,31 @@ NOTIFY pgrst, 'reload schema';`;
           const deltaY = currentY - startY;
           const deltaX = currentX - startX;
 
-          // Batalkan bila swipe horizontal mendominasi (scroll tabel/slicer)
-          if (!isPulling && Math.abs(deltaX) > Math.abs(deltaY)) {
+          // Batalkan bila swipe horizontal atau diagonal mendominasi
+          if (!isPulling && (Math.abs(deltaX) * 1.6 > Math.abs(deltaY) || deltaY < -4)) {
             isTouching = false;
             return;
           }
 
-          if (deltaY > 6) {
+          if (deltaY > deadzone) {
+            if (!isPulling && deltaY < Math.abs(deltaX) * 1.8) {
+              isTouching = false;
+              return;
+            }
             isPulling = true;
             if (e.cancelable && e.preventDefault) e.preventDefault();
 
-            const pullDistance = Math.min(maxPull, Math.pow(deltaY, 0.85) * 1.6);
+            const effectiveDelta = Math.max(0, deltaY - deadzone);
+            const pullDistance = Math.min(maxPull, Math.pow(effectiveDelta, 0.85) * 1.55);
             const progress = Math.min(1, pullDistance / threshold);
 
+            content.classList.remove('ptr-settling');
             indicator.classList.add('ptr-pulling');
             content.classList.add('ptr-pulling');
 
             const indicatorY = Math.min(20, -75 + (pullDistance * 1.15));
             indicator.style.transform = `translate(-50%, ${indicatorY}px)`;
-            content.style.transform = `translateY(${pullDistance * 0.32}px)`;
+            content.style.transform = `translateY(${pullDistance * 0.28}px)`;
 
             arrow.hidden = false;
             spinner.hidden = true;
@@ -7157,7 +7381,7 @@ NOTIFY pgrst, 'reload schema';`;
               arrow.style.transform = `rotate(${progress * 180}deg)`;
               if (label) label.textContent = 'Tarik untuk memuat ulang';
             }
-          } else if (deltaY < 0 && isPulling) {
+          } else if (deltaY <= 0 && isPulling) {
             resetPtr();
           }
         }
@@ -7171,10 +7395,14 @@ NOTIFY pgrst, 'reload schema';`;
             return;
           }
 
+          // Cegah synthetic click setelah user menarik layar
+          suppressClickUntil = Math.max(suppressClickUntil, Date.now() + 420);
+
           const wasReady = indicator.classList.contains('ptr-ready');
           isPulling = false;
           indicator.classList.remove('ptr-pulling');
           content.classList.remove('ptr-pulling');
+          content.classList.add('ptr-settling');
 
           if (wasReady && !isRefreshing) {
             isRefreshing = true;
@@ -7182,7 +7410,7 @@ NOTIFY pgrst, 'reload schema';`;
             indicator.classList.add('ptr-refreshing');
 
             indicator.style.transform = 'translate(-50%, 16px)';
-            content.style.transform = 'translateY(0)';
+            content.style.transform = '';
 
             arrow.hidden = true;
             spinner.hidden = false;
@@ -7215,6 +7443,7 @@ NOTIFY pgrst, 'reload schema';`;
           indicator.style.transform = '';
           content.classList.remove('ptr-pulling');
           content.style.transform = '';
+          setTimeout(() => content.classList.remove('ptr-settling'), 240);
           if (arrow) {
             arrow.style.transform = '';
             arrow.hidden = false;
@@ -7231,6 +7460,7 @@ NOTIFY pgrst, 'reload schema';`;
       }
 
       function bindEvents() {
+        initTouchProtection();
         initPullToRefresh();
         el('setupForm').addEventListener('submit', handleSetupSubmit);
         el('copySqlBtn').addEventListener('click', copyDatabaseSql);
@@ -7253,24 +7483,29 @@ NOTIFY pgrst, 'reload schema';`;
         if (el('dashboardRealtimeBtn')) el('dashboardRealtimeBtn').addEventListener('click', () => { selectedDashboardDate = 'realtime'; el('dashboardDateFilter').value = todayISO(); renderDashboard(); });
         
         el('nav').addEventListener('click', event => {
+          if (Date.now() < suppressClickUntil || openedModals().length > 0) return;
           const button = event.target.closest('button[data-view]');
           if (button) switchView(button.dataset.view);
         });
         document.addEventListener('click', event => {
+          const close = event.target.closest('[data-close]');
+          if (close) {
+            closeModal(close.dataset.close);
+            return;
+          }
+          if (Date.now() < suppressClickUntil || openedModals().length > 0) return;
           const go = event.target.closest('[data-go]');
           if (go) switchView(go.dataset.go);
-          const close = event.target.closest('[data-close]');
-          if (close) closeModal(close.dataset.close);
         });
         el('menuBtn').addEventListener('click', toggleSidebar);
-        el('overlay').addEventListener('click', toggleSidebar);
+        el('overlay').addEventListener('click', closeSidebar);
 
         el('globalStore').addEventListener('change', event => {
-          selectedGlobalStore = event.target.value;
+          const nextStore = saveSelectedGlobalStore(event.target.value);
           const inventoryStore = el('inventoryStoreFilter');
           const materialsStore = el('materialsStoreFilter');
-          if (inventoryStore && [...inventoryStore.options].some(option => option.value === event.target.value)) inventoryStore.value = event.target.value;
-          if (materialsStore && [...materialsStore.options].some(option => option.value === event.target.value)) materialsStore.value = event.target.value;
+          if (inventoryStore && [...inventoryStore.options].some(option => option.value === nextStore)) inventoryStore.value = nextStore;
+          if (materialsStore && [...materialsStore.options].some(option => option.value === nextStore)) materialsStore.value = nextStore;
           renderAll();
         });
 
@@ -7336,24 +7571,25 @@ NOTIFY pgrst, 'reload schema';`;
         }
       }
       async function changeConnection() { if (!confirm('Ubah koneksi Supabase? Anda akan keluar dari sesi saat ini.')) return; forceSetupScreen = true; stopCloudRefresh(); if (db) await db.auth.signOut(); else showSetup(); }
-      function switchView(view) {
+      function switchView(view, { preserveSidebar = false } = {}) {
         repairScrollState();
-        if (isEmployee() && view !== 'inventory' && view !== 'warehouse') view = 'inventory';
+        if (state.profile && !canViewAll() && view !== 'inventory' && view !== 'warehouse') view = 'inventory';
         const VALID_VIEWS = ['dashboard', 'inventory', 'warehouse', 'materials', 'settings'];
-        if (!VALID_VIEWS.includes(view)) view = isEmployee() ? 'inventory' : 'dashboard';
+        if (!VALID_VIEWS.includes(view)) view = (state.profile && !canViewAll()) ? 'inventory' : 'dashboard';
         activeView = view;
+        saveActiveView(view);
         document.querySelectorAll('.view').forEach(v => v.classList.toggle('active', v.id === `view-${view}`));
         document.querySelectorAll('#nav button').forEach(b => b.classList.toggle('active', b.dataset.view === view));
         const headings = { dashboard: 'Dashboard', inventory: 'Rekapan Bahan Toko', warehouse: 'Rekapan Bahan Gudang', materials: 'Daftar Bahan Toko', settings: 'Cloud & Pengaturan' };
         if (el('pageHeading')) el('pageHeading').textContent = headings[view] || 'Dashboard';
         if (el('globalStore')) el('globalStore').hidden = !canViewAll() || view === 'settings';
         if (el('headerAddStoreBtn')) el('headerAddStoreBtn').hidden = !canViewAll() || view === 'settings';
-        if (window.innerWidth <= 780) closeSidebar();
+        if (!preserveSidebar && window.innerWidth <= 780) closeSidebar();
         if (view === 'dashboard') renderDashboard();
         if (view === 'inventory') renderInventory();
         if (view === 'warehouse') renderWarehouse();
         if (view === 'materials') renderMaterials();
-        if (view === 'settings') { renderProfiles(); renderSafetyPanels(); renderStoresTable(); }
+        if (view === 'settings') { renderProfiles({ force: true }); renderSafetyPanels(); renderStoresTable(); }
         requestAnimationFrame(repairScrollState);
       }
       function toggleSidebar() {
@@ -7471,15 +7707,15 @@ NOTIFY pgrst, 'reload schema';`;
       function selectEventWorkspace() {}
       function switchEventTab() {}
       function selectedInventoryDate() { return el('inventoryDateFilter')?.value || todayISO(); }
-      function selectedInventoryStore() { if (isEmployee()) return employeeBranch(); const value = el('globalStore')?.value; return value && value !== 'all' ? value : ''; }
-      function selectedMaterialStore() { if (isEmployee()) return employeeBranch(); const value = el('globalStore')?.value; return value && value !== 'all' ? value : ''; }
+      function selectedInventoryStore() { if (isEmployee()) return employeeBranch(); const value = currentGlobalStore(); return value && value !== 'all' ? value : ''; }
+      function selectedMaterialStore() { if (isEmployee()) return employeeBranch(); const value = currentGlobalStore(); return value && value !== 'all' ? value : ''; }
 
       function shiftInventoryDate(days) { const current = new Date(`${selectedInventoryDate()}T12:00:00+07:00`); current.setDate(current.getDate() + days); changeInventoryDate(jakartaDate(current)); }
       function changeInventoryDate(date) { el('inventoryDateFilter').value = date; renderInventory(); }
       function dailyRowsForSelection() { const date = selectedInventoryDate(); const store = selectedInventoryStore(); return state.inventoryDaily.filter(row => row.date === date && (!store || row.store === store)); }
 
       function selectedWarehouseDate() { return el('warehouseDateFilter')?.value || todayISO(); }
-      function selectedWarehouseStore() { if (isEmployee()) return employeeBranch(); const value = el('globalStore')?.value; return value && value !== 'all' ? value : ''; }
+      function selectedWarehouseStore() { if (isEmployee()) return employeeBranch(); const value = currentGlobalStore(); return value && value !== 'all' ? value : ''; }
       function shiftWarehouseDate(days) { const current = new Date(`${selectedWarehouseDate()}T12:00:00+07:00`); current.setDate(current.getDate() + days); changeWarehouseDate(jakartaDate(current)); }
       function changeWarehouseDate(date) { if (el('warehouseDateFilter')) el('warehouseDateFilter').value = date; renderWarehouse(); }
 
@@ -7805,84 +8041,58 @@ NOTIFY pgrst, 'reload schema';`;
         return {
           view: activeView,
           scrollX: position.x,
-          scrollY: position.y,
-          focusedId: document.activeElement?.id || ''
+          scrollY: position.y
         };
       }
       function canRestoreView(view) {
-        const valid = ['dashboard', 'transactions', 'inventory', 'warehouse', 'materials', 'events', 'payroll', 'settings'];
+        const valid = ['dashboard', 'inventory', 'warehouse', 'materials', 'settings'];
         if (!valid.includes(view)) return false;
-        if (isEventEmployee()) return view === 'events';
+        if (isEventEmployee()) return false;
         if (isEmployee()) return view === 'inventory' || view === 'warehouse';
-        if (!canViewAll() && (view === 'materials' || view === 'events' || view === 'payroll' || view === 'settings')) return false;
+        if (!canViewAll() && (view === 'dashboard' || view === 'materials' || view === 'settings')) return false;
         return true;
       }
       function currentLiveSyncUiState(fallback = null) {
-        const locked = shouldLockBackground() || document.body.classList.contains('modal-scroll-locked');
-        if (locked && fallback) return { ...fallback };
         const position = effectivePageScrollPosition();
         return {
           view: activeView,
           scrollX: position.x,
-          scrollY: position.y,
-          focusedId: document.activeElement?.id || fallback?.focusedId || ''
+          scrollY: position.y
         };
       }
       function renderWithoutViewportJump(renderFn, snapshot = null) {
         if (typeof renderFn !== "function") return snapshot || null;
-        const desired = snapshot || captureSyncUiState();
+        const desired = currentLiveSyncUiState(snapshot);
         if (shouldLockBackground()) {
           try { renderFn(); } catch (e) { console.warn('renderFn error:', e); }
           return desired;
         }
         const x = Math.max(0, Number(desired.scrollX) || 0);
         const y = Math.max(0, Number(desired.scrollY) || 0);
-        const body = document.body;
-        const previous = {
-          position: body.style.position,
-          top: body.style.top,
-          left: body.style.left,
-          right: body.style.right,
-          width: body.style.width,
-          overflowY: body.style.overflowY
-        };
-        body.style.position = 'fixed';
-        body.style.top = `-${y}px`;
-        body.style.left = `-${x}px`;
-        body.style.right = '0';
-        body.style.width = '100%';
-        body.style.overflowY = 'scroll';
         try {
           renderFn();
         } catch (e) {
           console.warn('renderFn error:', e);
         } finally {
-          body.style.position = previous.position;
-          body.style.top = previous.top;
-          body.style.left = previous.left;
-          body.style.right = previous.right;
-          body.style.width = previous.width;
-          body.style.overflowY = previous.overflowY;
-          const maxY = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
-          window.scrollTo(x, Math.min(y, maxY));
+          if (!isUserInteractingTouch && !shouldLockBackground()) {
+            const curX = window.scrollX || window.pageXOffset || 0;
+            const curY = window.scrollY || window.pageYOffset || 0;
+            if (Math.abs(curY - y) > 2 || Math.abs(curX - x) > 2) {
+              const maxY = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+              window.scrollTo(x, Math.min(y, maxY));
+            }
+          }
         }
         return desired;
       }
       function restoreSyncUiState(snapshot, { scroll = false } = {}) {
         if (!snapshot) return;
-        if (canRestoreView(snapshot.view) && activeView !== snapshot.view) switchView(snapshot.view);
-        if (scroll && !shouldLockBackground()) {
+        if (state.profile && !canRestoreView(activeView)) {
+          switchView(isEmployee() ? 'inventory' : 'dashboard', { preserveSidebar: true });
+        }
+        if (scroll && !shouldLockBackground() && !isUserInteractingTouch) {
           const maxY = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
           window.scrollTo(snapshot.scrollX, Math.min(snapshot.scrollY, maxY));
-        }
-        const focused = snapshot.focusedId ? el(snapshot.focusedId) : null;
-        if (focused && !focused.disabled && focused.offsetParent !== null) {
-          const sx = window.scrollX || window.pageXOffset;
-          const sy = window.scrollY || window.pageYOffset;
-          try { focused.focus({ preventScroll: true }); } catch (_) { focused.focus(); }
-          if (!scroll && !shouldLockBackground()) {
-            window.scrollTo(sx, sy);
-          }
         }
       }
 
@@ -7947,7 +8157,6 @@ NOTIFY pgrst, 'reload schema';`;
               console.warn('Profile sync notice:', profileError);
             } else if (profileData) {
               state.profile = profileData;
-              applyRoleUI();
             }
           }
           const stores = accessibleStores();
@@ -7978,7 +8187,7 @@ NOTIFY pgrst, 'reload schema';`;
             ? fetchAllCloudRows(() => db.from('deleted_items').select('*').order('deleted_at', { ascending: false }).order('id', { ascending: true }))
             : Promise.resolve({ data: [], error: null });
           const auditLogsPromise = isAdmin()
-            ? db.from('audit_logs').select('id,occurred_at,actor_user_id,actor_email,action,table_name,row_id,old_data,new_data').order('occurred_at', { ascending: false }).limit(200)
+            ? db.from('audit_logs').select('*').limit(200)
             : Promise.resolve({ data: [], error: null });
 
           const [inventoryResult, dailyResult, profilesResult, deletedItemsResult, auditLogsResult, storesResult] = await Promise.all([inventoryPromise, dailyPromise, profilesPromise, deletedItemsPromise, auditLogsPromise, storesPromise]);
@@ -8016,7 +8225,11 @@ NOTIFY pgrst, 'reload schema';`;
           if (Array.isArray(effectiveDailyResult.data)) state.inventoryDaily = effectiveDailyResult.data.map(rowToDailyRecord);
           if (Array.isArray(profilesResult.data)) state.profiles = profilesResult.data;
           if (Array.isArray(deletedItemsResult.data)) state.deletedItems = deletedItemsResult.data;
-          if (Array.isArray(auditLogsResult.data)) state.auditLogs = auditLogsResult.data;
+          if (Array.isArray(auditLogsResult.data)) {
+            state.auditLogs = [...auditLogsResult.data].sort((a, b) =>
+              String(b.occurred_at || b.created_at || '').localeCompare(String(a.occurred_at || a.created_at || ''))
+            ).slice(0, 200);
+          }
           if (Array.isArray(storesResult.data)) {
             const deleted = getDeletedStores();
             state.stores = storesResult.data.map(rowToStore).filter(s => !deleted.includes(s.name));
@@ -8029,7 +8242,7 @@ NOTIFY pgrst, 'reload schema';`;
               const newRows = missingInCloud.map(name => storeToRow({ id: uid(), name, createdAt: new Date().toISOString() }));
               db.from('stores').upsert(newRows).then(({ error }) => {
                 if (!error) {
-                  newRows.forEach(r => state.stores.push(rowToStore(r)));
+                  newRows.forEach(r => upsertLocalState('stores', rowToStore(r), 'name'));
                   refreshStoresList();
                 }
               }).catch(() => {});
@@ -8051,6 +8264,7 @@ NOTIFY pgrst, 'reload schema';`;
             saveCustomStores(updatedLocal);
           }
           refreshStoresList();
+          cloudInitialSyncCompleted = true;
 
           state.updatedAt = new Date().toISOString();
           setCloudStatus('online', 'Terhubung');
@@ -8134,10 +8348,24 @@ NOTIFY pgrst, 'reload schema';`;
         }
       }
 
+      function isUserBusyWithControl() {
+        if (isUserInteractingTouch) return true;
+        if (Date.now() - lastTouchEndTime < 360) return true;
+        const active = document.activeElement;
+        if (!active) return false;
+        if (active.id === 'globalStore' || active.type === 'date') return true;
+        if (openedModals().length > 0 && (active.tagName === 'INPUT' || active.tagName === 'SELECT' || active.tagName === 'TEXTAREA')) return true;
+        return false;
+      }
+
       function scheduleRealtimeRender() {
         clearTimeout(realtimeDebounce);
         realtimeDebounce = setTimeout(() => {
           if (!currentSession) return;
+          if (isUserInteractingTouch || (Date.now() - lastTouchEndTime < 320)) {
+            scheduleRealtimeRender();
+            return;
+          }
           const uiState = captureSyncUiState();
           renderWithoutViewportJump(() => {
             refreshEventSelects();
@@ -8147,7 +8375,7 @@ NOTIFY pgrst, 'reload schema';`;
           }, uiState);
           setCloudStatus('online', 'Real Time');
           scheduleLocalSnapshotSave();
-        }, 120);
+        }, 180);
       }
       function scheduleProfileScopeReload() {
         clearTimeout(realtimeProfileReloadTimer);
@@ -8163,7 +8391,7 @@ NOTIFY pgrst, 'reload schema';`;
           if (table === 'audit_logs') {
             if (!isAdmin() || eventType === 'DELETE' || !row?.id) return;
             upsertLocalState('auditLogs', row);
-            state.auditLogs = (state.auditLogs || []).sort((a, b) => String(b.occurred_at || '').localeCompare(String(a.occurred_at || ''))).slice(0, 200);
+            state.auditLogs = (state.auditLogs || []).sort((a, b) => String(b.occurred_at || b.created_at || '').localeCompare(String(a.occurred_at || a.created_at || ''))).slice(0, 200);
             scheduleRealtimeRender();
             return;
           }
@@ -8258,9 +8486,10 @@ NOTIFY pgrst, 'reload schema';`;
             });
         } catch (_) {}
 
-        // Fallback polling berkala (40 detik) agar data antar akun selalu tersinkronkan
+        // Fallback polling berkala (40 detik) yang menghormati interaksi user aktif
         refreshTimer = setInterval(() => {
           if (!currentSession || dataLoading || !navigator.onLine) return;
+          if (document.hidden || isUserBusyWithControl()) return;
           loadCloudData(true).catch(() => {});
         }, 40000);
       }
@@ -8282,14 +8511,19 @@ NOTIFY pgrst, 'reload schema';`;
           flushPendingOperations().catch(() => {});
         }
       });
-      window.addEventListener('focus', () => {
-        if (currentSession && navigator.onLine && !dataLoading) {
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden) {
+          lastHiddenTimestamp = Date.now();
+          return;
+        }
+        const hiddenDuration = lastHiddenTimestamp ? (Date.now() - lastHiddenTimestamp) : 0;
+        if (currentSession && navigator.onLine && !dataLoading && hiddenDuration >= 20000 && openedModals().length === 0) {
           loadCloudData(true).catch(() => {});
         }
       });
 
       function renderAll() { renderDashboard(); renderInventory(); renderWarehouse(); renderMaterials(); renderProfiles(); renderSafetyPanels(); renderStoresTable(); }
-      function filteredByGlobal(items) { const storeItems = items.filter(item => !item.eventId && canAccessStore(item.store)); const activeStore = isEmployee() ? employeeBranch() : selectedGlobalStore; return activeStore === 'all' || !activeStore ? storeItems : storeItems.filter(item => item.store === activeStore); }
+      function filteredByGlobal(items) { const storeItems = items.filter(item => !item.eventId && canAccessStore(item.store)); const activeStore = currentGlobalStore(); return activeStore === 'all' || !activeStore ? storeItems : storeItems.filter(item => item.store === activeStore); }
       function sumByType(rows, type) { return rows.filter(t => t.type === type).reduce((sum, t) => sum + t.amount, 0); }
       function normalizePaymentMethod(value) { return value === 'cash' ? 'cash' : 'qris'; }
       function paymentMethodLabel(value) { return normalizePaymentMethod(value) === 'cash' ? 'Cash' : 'QRIS'; }
@@ -8303,7 +8537,9 @@ NOTIFY pgrst, 'reload schema';`;
       function applyDashboardRecapVisibility() {
         [['daily', 'dailyRecapContent', 'dailyRecapToggle', 'dailyRecapHeading', 'Rekapan Harian'], ['monthly', 'monthlyRecapContent', 'monthlyRecapToggle', 'monthlyRecapHeading', 'Rekapan Bulanan']].forEach(([key, contentId, toggleId, headingId, fallback]) => {
           const expanded = dashboardRecapVisibility[key] !== false;
-          const content = el(contentId); const button = el(toggleId); const label = el(headingId)?.textContent || fallback;
+          const content = el(contentId); const button = el(toggleId);
+          if (!content || !button) return;
+          const label = el(headingId)?.textContent || fallback;
           content.hidden = !expanded;
           button.innerHTML = dashboardVisibilityIcon(expanded);
           button.setAttribute('aria-expanded', String(expanded));
@@ -8345,7 +8581,7 @@ NOTIFY pgrst, 'reload schema';`;
         const safeStockMaterials = materials.filter(i => Number(i.stock || 0) > Number(i.min || 0));
         const outOfStockMaterials = materials.filter(i => Number(i.stock || 0) <= 0);
 
-        const selectedStore = isEmployee() ? employeeBranch() : selectedGlobalStore;
+        const selectedStore = currentGlobalStore();
         const storeFilter = selectedStore === 'all' || !selectedStore ? '' : selectedStore;
         const dailyRows = dailyRowsForDisplay(date, storeFilter).filter(item => canAccessStore(item.store));
 
@@ -8533,7 +8769,7 @@ NOTIFY pgrst, 'reload schema';`;
         const date = selectedInventoryDate();
         const query = el('inventorySearch')?.value?.toLowerCase()?.trim() || '';
         const statusFilter = el('inventoryStatusFilter')?.value || 'all';
-        const store = canViewAll() ? (el('globalStore')?.value || '') : branch;
+        const store = canViewAll() ? currentGlobalStore() : branch;
         const rows = dailyRowsForDisplay(date, store, null).filter(item => {
           const matchesQuery = !query || item.name.toLowerCase().includes(query);
           const matchesStatus = statusFilter === 'all' || (statusFilter === 'open' && !item.isClosed) || (statusFilter === 'closed' && item.isClosed) || (statusFilter === 'used' && item.usedStock > 0);
@@ -8562,7 +8798,7 @@ NOTIFY pgrst, 'reload schema';`;
         const date = selectedWarehouseDate();
         const query = el('warehouseSearch')?.value?.toLowerCase()?.trim() || '';
         const statusFilter = el('warehouseStatusFilter')?.value || 'all';
-        const store = canViewAll() ? (el('globalStore')?.value || '') : branch;
+        const store = canViewAll() ? currentGlobalStore() : branch;
         const rows = dailyRowsForDisplay(date, store, 'gudang').filter(item => {
           const matchesQuery = !query || item.name.toLowerCase().includes(query);
           const matchesStatus = statusFilter === 'all' || (statusFilter === 'open' && !item.isClosed) || (statusFilter === 'closed' && item.isClosed) || (statusFilter === 'used' && item.usedStock > 0);
@@ -8595,7 +8831,7 @@ NOTIFY pgrst, 'reload schema';`;
       function renderMaterials() {
         if (!canViewAll()) return;
         const query = el('materialsSearch')?.value?.toLowerCase()?.trim() || '';
-        const store = isEmployee() ? employeeBranch() : (el('globalStore')?.value || '');
+        const store = isEmployee() ? employeeBranch() : currentGlobalStore();
         const editable = isAdmin();
         const exactStore = store && store !== 'all';
         const rows = state.inventory.filter(item => {
@@ -8727,8 +8963,8 @@ NOTIFY pgrst, 'reload schema';`;
         refreshStoresList();
 
         // 4. Perbarui selektor UI segera
+        saveSelectedGlobalStore(name);
         applyRoleUI();
-        selectedGlobalStore = name;
         if (el('globalStore')) el('globalStore').value = name;
         renderStoresTable();
         renderAll();
@@ -8807,13 +9043,13 @@ NOTIFY pgrst, 'reload schema';`;
 
         // 7. Reset selectedGlobalStore jika toko yang dihapus sedang dipilih
         if (selectedGlobalStore === storeName) {
-          selectedGlobalStore = 'all';
+          saveSelectedGlobalStore('all');
           if (el('globalStore')) el('globalStore').value = 'all';
         }
 
         // 8. Perbarui tampilan
         applyRoleUI();
-        renderProfiles();
+        renderProfiles({ force: true });
         renderStoresTable();
         renderStoreSummary(currentMonth());
         renderAll();
@@ -8935,8 +9171,9 @@ NOTIFY pgrst, 'reload schema';`;
         deleteStore(storeName);
       }
 
-      function renderProfiles() {
+      function renderProfiles({ force = false } = {}) {
         if (!canViewAll() || !el('profilesTable')) return;
+        if (!force && document.activeElement && el('profilesTable').contains(document.activeElement)) return;
         if (!state.profiles.length) { el('profilesTable').innerHTML = emptyState('Belum ada profil akun', 'Sinkronkan ulang setelah membuat pengguna di Supabase Authentication.'); return; }
         const editable = isAdmin();
         const sortedEvents = activeEvents().slice().sort((a, b) => b.eventDate.localeCompare(a.eventDate));
@@ -8996,7 +9233,7 @@ NOTIFY pgrst, 'reload schema';`;
         if (el('trashCountBadge')) el('trashCountBadge').textContent = `${number(trash.length)} item`;
         el('trashTable').innerHTML = trash.length ? `<table><thead><tr><th>Dihapus</th><th>Jenis</th><th>Toko</th><th>Data</th><th>Detail</th><th>Aksi</th></tr></thead><tbody>${trash.map(item => `<tr><td>${escapeHtml(formatSavedDateTime(item.deleted_at))}</td><td><span class="badge badge-low">${escapeHtml(SAFETY_TABLE_LABELS[item.table_name] || item.table_name)}</span></td><td>${escapeHtml(item.store || '-')}</td><td><strong>${escapeHtml(item.label || item.id)}</strong><br><small class="muted">ID ${escapeHtml(item.id)}</small></td><td>${escapeHtml(item.detail || '-')}</td><td><button class="btn btn-light btn-sm" data-restore-soft-delete="${escapeHtml(item.id)}" data-restore-table="${escapeHtml(item.table_name)}">Pulihkan</button></td></tr>`).join('')}</tbody></table>` : emptyState('Sampah kosong', 'Belum ada data yang dihapus sejak proteksi soft-delete diaktifkan.');
         const logs = state.auditLogs || [];
-        el('auditLogTable').innerHTML = logs.length ? `<table><thead><tr><th>Waktu</th><th>User</th><th>Aktivitas</th><th>Tabel</th><th>ID Data</th></tr></thead><tbody>${logs.map(item => `<tr><td>${escapeHtml(formatSavedDateTime(item.occurred_at))}</td><td>${escapeHtml(item.actor_email || item.actor_user_id || 'Sistem')}</td><td><span class="badge ${auditActionLabel(item.action, item) === 'Hard Delete' ? 'badge-expense' : auditActionLabel(item.action, item) === 'Masuk Sampah' ? 'badge-low' : 'badge-ok'}">${escapeHtml(auditActionLabel(item.action, item))}</span></td><td>${escapeHtml(SAFETY_TABLE_LABELS[item.table_name] || item.table_name)}</td><td><small>${escapeHtml(item.row_id || '-')}</small></td></tr>`).join('')}</tbody></table>` : emptyState('Audit log masih kosong', 'Aktivitas baru akan tercatat otomatis ketika data ditambah, diedit, dihapus, atau dipulihkan.');
+        el('auditLogTable').innerHTML = logs.length ? `<table><thead><tr><th>Waktu</th><th>User</th><th>Aktivitas</th><th>Tabel</th><th>ID Data</th></tr></thead><tbody>${logs.map(item => `<tr><td>${escapeHtml(formatSavedDateTime(item.occurred_at || item.created_at))}</td><td>${escapeHtml(item.actor_email || item.actor_user_id || item.performed_by || 'Sistem')}</td><td><span class="badge ${auditActionLabel(item.action, item) === 'Hard Delete' ? 'badge-expense' : auditActionLabel(item.action, item) === 'Masuk Sampah' ? 'badge-low' : 'badge-ok'}">${escapeHtml(auditActionLabel(item.action, item))}</span></td><td>${escapeHtml(SAFETY_TABLE_LABELS[item.table_name] || item.table_name)}</td><td><small>${escapeHtml(item.row_id || item.record_id || '-')}</small></td></tr>`).join('')}</tbody></table>` : emptyState('Audit log masih kosong', 'Aktivitas baru akan tercatat otomatis ketika data ditambah, diedit, dihapus, atau dipulihkan.');
       }
       async function handleTrashTableClick(event) {
         const button = event.target.closest('[data-restore-soft-delete]');
@@ -9076,7 +9313,7 @@ NOTIFY pgrst, 'reload schema';`;
 
         const admins = state.profiles.filter(item => item.role === 'admin');
         if (userId === state.profile.user_id && profile.role === 'admin' && newRole !== 'admin' && admins.length <= 1) {
-          renderProfiles();
+          renderProfiles({ force: true });
           return toast('Minimal harus ada satu akun Admin.');
         }
 
@@ -9097,7 +9334,7 @@ NOTIFY pgrst, 'reload schema';`;
           applyRoleUI();
         }
         scheduleLocalSnapshotSave(0);
-        renderProfiles();
+        renderProfiles({ force: true });
 
         try {
           const result = await durableWrite({
@@ -9145,7 +9382,7 @@ NOTIFY pgrst, 'reload schema';`;
       function exportTransactionsCSV() {}
       function exportInventoryCSV() {
         if (!canViewAll() && !employeeBranch()) return toast('Cabang akun belum ditetapkan.');
-        const date = selectedInventoryDate(); const store = canViewAll() ? el('globalStore').value : employeeBranch();
+        const date = selectedInventoryDate(); const store = canViewAll() ? currentGlobalStore() : employeeBranch();
         const accessibleRows = dailyRowsForDisplay(date, store).filter(item => canAccessStore(item.store));
         const rows = [['Tanggal', 'Toko', 'Nama Bahan', 'Satuan', 'Stok Awal', 'Stok Masuk', 'Stok Akhir', 'Jumlah Terpakai', 'Stok Minimum', 'Status Bahan', 'Status Closing', 'Disimpan Pada', 'Keterangan']];
         accessibleRows.forEach(i => { const materialStatus = getDailyMaterialStatus(i); rows.push([i.date, i.store, i.name, i.unit || 'unit', i.openingStock, i.stockIn, i.closingStock == null ? '' : i.closingStock, i.usedStock, materialStatus.min, materialStatus.label, i.isClosed ? 'Sudah Closing' : 'Belum Closing', i.isClosed ? formatSavedDateTime(i.closedAt || i.updatedAt) : '', i.note || '']); });
@@ -9154,7 +9391,7 @@ NOTIFY pgrst, 'reload schema';`;
       function exportWarehouseCSV() {
         if (!canViewAll() && !employeeBranch()) return toast('Cabang akun belum ditetapkan.');
         const date = selectedWarehouseDate();
-        const store = canViewAll() ? (el('globalStore')?.value || '') : employeeBranch();
+        const store = canViewAll() ? currentGlobalStore() : employeeBranch();
         const accessibleRows = dailyRowsForDisplay(date, store, 'gudang').filter(item => canAccessStore(item.store));
         const rows = [['Tanggal', 'Toko', 'Nama Bahan', 'Satuan', 'Stok Awal Gudang', 'Stok Masuk Gudang', 'Stok Akhir Gudang', 'Jumlah Keluar / Terpakai', 'Stok Minimum', 'Status Bahan', 'Status Closing', 'Disimpan Pada', 'Keterangan']];
         accessibleRows.forEach(i => {
@@ -9203,8 +9440,7 @@ NOTIFY pgrst, 'reload schema';`;
             }
           }
           const auditResult = await fetchAllCloudRows(() => db.from('audit_logs').select('*').order('id', { ascending: true }));
-          if (auditResult.error) throw auditResult.error;
-          const payload = { version: 16, mode: 'production-safety', exportedAt: new Date().toISOString(), project: 'appsrekapan', stores: STORES, rawTables, auditLogs: auditResult.data || [] };
+          const payload = { version: 16, mode: 'production-safety', exportedAt: new Date().toISOString(), project: 'appsrekapan', stores: STORES, rawTables, auditLogs: auditResult.error ? [] : (auditResult.data || []) };
           downloadFile(`backup-rekapan-id-lengkap-${todayISO()}.json`, JSON.stringify(payload, null, 2), 'application/json');
           toast('Backup lengkap berhasil diunduh.');
         } catch (error) { showSyncError(error); } finally { el('loadingCover').hidden = true; }
@@ -9271,7 +9507,7 @@ NOTIFY pgrst, 'reload schema';`;
   <script>
     if ('serviceWorker' in navigator && location.protocol !== 'file:') {
       window.addEventListener('load', () => {
-        navigator.serviceWorker.register('./sw.js?v=rekapan-bahan-v10').then((registration) => {
+        navigator.serviceWorker.register('./sw.js?v=rekapan-bahan-v11').then((registration) => {
           registration.update().catch(() => { });
         }).catch((error) => {
           console.warn('Service worker tidak dapat didaftarkan:', error);
