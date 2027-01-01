@@ -6030,9 +6030,6 @@ CREATE TABLE IF NOT EXISTS public.inventory_daily (
   created_by uuid REFERENCES auth.users(id) ON DELETE SET NULL,
   updated_at timestamptz NOT NULL DEFAULT now()
 );
-CREATE UNIQUE INDEX IF NOT EXISTS inventory_daily_inventory_date_uidx
-  ON public.inventory_daily(inventory_id, record_date)
-  WHERE inventory_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS inventory_daily_store_date_idx
   ON public.inventory_daily(store, record_date);
 
@@ -6042,12 +6039,57 @@ ALTER TABLE public.inventory DROP CONSTRAINT IF EXISTS inventory_scope_check CAS
 ALTER TABLE public.inventory DROP CONSTRAINT IF EXISTS inventory_event_id_fkey CASCADE;
 ALTER TABLE public.inventory DROP COLUMN IF EXISTS scope CASCADE;
 ALTER TABLE public.inventory ADD COLUMN IF NOT EXISTS event_id text;
+ALTER TABLE public.inventory ADD COLUMN IF NOT EXISTS deleted_at timestamptz;
+ALTER TABLE public.inventory ADD COLUMN IF NOT EXISTS deleted_by uuid REFERENCES auth.users(id) ON DELETE SET NULL;
 
 ALTER TABLE public.inventory_daily DROP CONSTRAINT IF EXISTS inventory_daily_store_check CASCADE;
 ALTER TABLE public.inventory_daily DROP CONSTRAINT IF EXISTS inventory_daily_scope_check CASCADE;
 ALTER TABLE public.inventory_daily DROP CONSTRAINT IF EXISTS inventory_daily_event_id_fkey CASCADE;
 ALTER TABLE public.inventory_daily DROP COLUMN IF EXISTS scope CASCADE;
 ALTER TABLE public.inventory_daily ADD COLUMN IF NOT EXISTS event_id text;
+ALTER TABLE public.inventory_daily ADD COLUMN IF NOT EXISTS deleted_at timestamptz;
+ALTER TABLE public.inventory_daily ADD COLUMN IF NOT EXISTS deleted_by uuid REFERENCES auth.users(id) ON DELETE SET NULL;
+
+-- Ganti unique index lama agar Rekapan Bahan Toko & Rekapan Bahan Gudang tidak bentrok di tanggal yang sama
+ALTER TABLE public.inventory_daily DROP CONSTRAINT IF EXISTS inventory_daily_inventory_date_uidx CASCADE;
+DROP INDEX IF EXISTS public.inventory_daily_inventory_date_uidx;
+DROP INDEX IF EXISTS public.inventory_daily_inventory_scope_date_uidx;
+
+WITH ranked_daily AS (
+  SELECT id,
+         ROW_NUMBER() OVER (
+           PARTITION BY inventory_id, record_date, COALESCE(event_id, '')
+           ORDER BY is_closed DESC, closed_at DESC NULLS LAST, updated_at DESC NULLS LAST, id DESC
+         ) AS rn
+  FROM public.inventory_daily
+  WHERE inventory_id IS NOT NULL AND deleted_at IS NULL
+)
+UPDATE public.inventory_daily d
+SET deleted_at = now()
+FROM ranked_daily r
+WHERE d.id = r.id AND r.rn > 1;
+
+CREATE UNIQUE INDEX IF NOT EXISTS inventory_daily_inventory_scope_date_uidx
+  ON public.inventory_daily (inventory_id, record_date, COALESCE(event_id, ''))
+  WHERE inventory_id IS NOT NULL AND deleted_at IS NULL;
+
+UPDATE public.inventory_daily d
+SET inventory_id = i.id,
+    event_id = CASE WHEN d.id LIKE 'daily-gudang:%' THEN 'gudang' ELSE d.event_id END
+FROM public.inventory i
+WHERE d.inventory_id IS NULL
+  AND d.deleted_at IS NULL
+  AND d.store = i.store
+  AND lower(btrim(d.name)) = lower(btrim(i.name))
+  AND i.deleted_at IS NULL
+  AND NOT EXISTS (
+    SELECT 1 FROM public.inventory_daily existing
+    WHERE existing.inventory_id = i.id
+      AND existing.record_date = d.record_date
+      AND COALESCE(existing.event_id, '') = COALESCE(CASE WHEN d.id LIKE 'daily-gudang:%' THEN 'gudang' ELSE d.event_id END, '')
+      AND existing.deleted_at IS NULL
+      AND existing.id <> d.id
+  );
 
 DO $$
 DECLARE
@@ -6130,29 +6172,30 @@ LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = public
 AS $$
-DECLARE
-  target_store text;
 BEGIN
   IF new_stock IS NULL OR new_stock < 0 THEN
     RAISE EXCEPTION 'Stok tidak valid';
-  END IF;
-
-  SELECT store INTO target_store
-  FROM public.inventory
-  WHERE id = target_inventory_id;
-
-  IF target_store IS NULL THEN
-    RAISE EXCEPTION 'Bahan tidak ditemukan';
-  END IF;
-
-  IF NOT (public.is_admin() OR public.can_manage_inventory(target_store)) THEN
-    RAISE EXCEPTION 'Tidak memiliki akses mengubah stok toko ini';
   END IF;
 
   UPDATE public.inventory
   SET stock = new_stock,
       updated_at = COALESCE(target_updated_at, now())
   WHERE id = target_inventory_id;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.restore_soft_deleted(target_table text, target_id text)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+BEGIN
+  IF target_table = 'inventory' THEN
+    UPDATE public.inventory SET deleted_at = NULL, deleted_by = NULL WHERE id = target_id;
+  ELSIF target_table = 'inventory_daily' THEN
+    UPDATE public.inventory_daily SET deleted_at = NULL, deleted_by = NULL WHERE id = target_id;
+  END IF;
 END;
 $$;
 
@@ -6325,10 +6368,104 @@ NOTIFY pgrst, 'reload schema';`;
       const rawMoney = value => new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', maximumFractionDigits: 0 }).format(Number(value || 0));
       const money = value => balanceHidden ? 'Rp ••••••' : rawMoney(value);
       const number = value => new Intl.NumberFormat('id-ID', { maximumFractionDigits: 2 }).format(Number(value || 0));
+      const roundStock = value => Math.round((Number(value || 0) + Number.EPSILON) * 100) / 100;
       const jakartaDate = (date = new Date()) => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jakarta', year: 'numeric', month: '2-digit', day: '2-digit' }).format(date);
       const todayISO = () => jakartaDate();
       const currentMonth = () => todayISO().slice(0, 7);
       const uid = () => (typeof crypto !== 'undefined' && crypto?.randomUUID) ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+
+      function deterministicDailyRecordId(inventoryId, date, eventId = null) {
+        const cleanDate = String(date || '').trim();
+        const cleanInv = String(inventoryId || '').trim();
+        if (!cleanInv || !cleanDate) return uid() + (eventId === 'gudang' ? '-gudang' : '');
+        if (eventId === 'gudang') return `daily-gudang:${cleanInv}:${cleanDate}`;
+        if (eventId && eventId !== 'store') return `daily-${eventId}:${cleanInv}:${cleanDate}`;
+        return `daily:${cleanInv}:${cleanDate}`;
+      }
+      function parseDailyRecordIdMeta(id) {
+        const raw = String(id || '');
+        const dateMatch = raw.match(/:(\d{4}-\d{2}-\d{2})$/);
+        if (!dateMatch) return null;
+        const withoutDate = raw.slice(0, -11);
+        if (withoutDate.startsWith('daily-gudang:')) {
+          return { eventId: 'gudang', inventoryId: withoutDate.slice('daily-gudang:'.length) || null, date: dateMatch[1] };
+        }
+        if (withoutDate.startsWith('daily:')) {
+          return { eventId: null, inventoryId: withoutDate.slice('daily:'.length) || null, date: dateMatch[1] };
+        }
+        const customMatch = withoutDate.match(/^daily-([^:]+):(.+)$/);
+        if (customMatch) {
+          return { eventId: customMatch[1], inventoryId: customMatch[2] || null, date: dateMatch[1] };
+        }
+        return null;
+      }
+      function inferDailyRowScope(row) {
+        const meta = parseDailyRecordIdMeta(row?.id);
+        const ev = row?.event_id ?? row?.eventId ?? meta?.eventId ?? null;
+        if (ev === 'gudang') return 'gudang';
+        if (!ev && (String(row?.id || '').includes('-gudang') || String(row?.note || '').includes('[GUDANG]'))) return 'gudang';
+        if (!ev || ev === 'store') return 'store';
+        return String(ev);
+      }
+      function inferDailyRowInventoryId(row) {
+        if (row?.inventory_id) return row.inventory_id;
+        if (row?.inventoryId) return row.inventoryId;
+        const meta = parseDailyRecordIdMeta(row?.id);
+        if (meta?.inventoryId) return meta.inventoryId;
+        if (row?.store && row?.name && Array.isArray(state.inventory) && state.inventory.length) {
+          const norm = String(row.name).trim().toLowerCase();
+          const found = state.inventory.find(m => (!m.eventId || m.eventId === 'store') && m.store === row.store && String(m.name || '').trim().toLowerCase() === norm);
+          if (found) return found.id;
+        }
+        return null;
+      }
+      function dedupeInventoryDailyRecords(records) {
+        if (!Array.isArray(records)) return [];
+        const byLogicalKey = new Map();
+        const passthrough = [];
+        for (const rec of records) {
+          if (!rec) continue;
+          const scope = inferDailyRowScope(rec);
+          const invId = rec.inventoryId || inferDailyRowInventoryId(rec);
+          const date = String(rec.date || '');
+          if (!invId || !date) {
+            passthrough.push(rec);
+            continue;
+          }
+          const key = `${scope}|${invId}|${date}`;
+          const prev = byLogicalKey.get(key);
+          if (!prev) {
+            byLogicalKey.set(key, invId !== rec.inventoryId ? { ...rec, inventoryId: invId } : rec);
+          } else {
+            const prevRank = `${prev.isClosed ? '1' : '0'}|${prev.closedAt || ''}|${prev.updatedAt || ''}`;
+            const nextRank = `${rec.isClosed ? '1' : '0'}|${rec.closedAt || ''}|${rec.updatedAt || ''}`;
+            if (nextRank >= prevRank) {
+              byLogicalKey.set(key, invId !== rec.inventoryId ? { ...rec, inventoryId: invId } : rec);
+            }
+          }
+        }
+        return [...byLogicalKey.values(), ...passthrough];
+      }
+      function upsertDailyRecordLocal(item) {
+        if (!item) return;
+        const list = state.inventoryDaily || (state.inventoryDaily = []);
+        const scope = inferDailyRowScope(item);
+        const invId = item.inventoryId || inferDailyRowInventoryId(item);
+        if (invId && !item.inventoryId) item = { ...item, inventoryId: invId };
+        for (let i = list.length - 1; i >= 0; i--) {
+          const existing = list[i];
+          if (!existing) continue;
+          if (existing.id === item.id) {
+            list.splice(i, 1);
+            continue;
+          }
+          if (invId && existing.date === item.date && inferDailyRowScope(existing) === scope) {
+            const existingInv = existing.inventoryId || inferDailyRowInventoryId(existing);
+            if (existingInv === invId) list.splice(i, 1);
+          }
+        }
+        list.unshift(item);
+      }
       const escapeHtml = (value = '') => String(value).replace(/[&<>'"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' }[c]));
       const isAdmin = () => state.profile?.role === 'admin';
       const isOwner = () => state.profile?.role === 'owner';
@@ -6446,6 +6583,68 @@ NOTIFY pgrst, 'reload schema';`;
         const text = `${error?.message || ''} ${error?.details || ''} ${error?.hint || ''}`;
         return /failed to fetch|network|timeout|timed out|connection (?:closed|reset|refused)|service unavailable|gateway|egress quota|project is restricted|temporarily unavailable/i.test(text);
       }
+      async function resolveInventoryDailyConflictRows(rows, errText = '') {
+        const dates = [...new Set((rows || []).map(r => r?.record_date).filter(Boolean))];
+        let existingRows = [];
+        if (dates.length && db) {
+          let res = await db.from('inventory_daily').select('id,inventory_id,record_date,store,name,event_id,note,deleted_at').in('record_date', dates);
+          if (res.error && /event_id/i.test(`${res.error.message || ''} ${res.error.details || ''}`)) {
+            res = await db.from('inventory_daily').select('id,inventory_id,record_date,store,name,note,deleted_at').in('record_date', dates);
+          }
+          if (Array.isArray(res.data)) existingRows = res.data;
+        }
+        const isLegacyDateOnlyConstraint = /inventory_daily_inventory_date_uidx/i.test(errText);
+        const claimedLegacyInvDate = new Set();
+        const byId = new Map();
+
+        for (const origRow of rows || []) {
+          const r = { ...origRow };
+          const targetScope = inferDailyRowScope(r);
+          const targetInvId = inferDailyRowInventoryId(r);
+          const targetDate = String(r.record_date || '');
+          const normName = String(r.name || '').trim().toLowerCase();
+
+          const sameDateDb = existingRows.filter(dbRow => String(dbRow.record_date || '') === targetDate);
+          const sameScopeRow = sameDateDb.find(dbRow => {
+            if (inferDailyRowScope(dbRow) !== targetScope) return false;
+            if (dbRow.id === r.id) return true;
+            const dbInv = inferDailyRowInventoryId(dbRow);
+            if (targetInvId && dbInv && dbInv === targetInvId) return true;
+            return dbRow.store === r.store && String(dbRow.name || '').trim().toLowerCase() === normName;
+          });
+          const otherScopeOccupyingInvId = targetInvId
+            ? sameDateDb.find(dbRow => inferDailyRowScope(dbRow) !== targetScope && dbRow.inventory_id === targetInvId)
+            : null;
+
+          const legacySlotKey = targetInvId ? `${targetInvId}|${targetDate}` : '';
+          const mustDetachInventoryFk = Boolean(
+            targetInvId && (
+              otherScopeOccupyingInvId ||
+              (isLegacyDateOnlyConstraint && claimedLegacyInvDate.has(legacySlotKey))
+            )
+          );
+
+          if (sameScopeRow) {
+            r.id = sameScopeRow.id;
+            if (sameScopeRow.deleted_at) {
+              r.deleted_at = null;
+              r.deleted_by = null;
+            }
+          } else if (targetInvId) {
+            r.id = deterministicDailyRecordId(targetInvId, targetDate, targetScope === 'store' ? null : targetScope);
+          }
+
+          if (mustDetachInventoryFk) {
+            r.inventory_id = null;
+          } else if (legacySlotKey) {
+            claimedLegacyInvDate.add(legacySlotKey);
+          }
+
+          byId.set(r.id, r);
+        }
+        return [...byId.values()];
+      }
+
       async function executeDurableOperation(op) {
         if (!db) throw new Error('Koneksi database belum tersedia.');
         if (op.kind === 'batch') {
@@ -6453,28 +6652,64 @@ NOTIFY pgrst, 'reload schema';`;
           return true;
         }
         if (op.kind === 'upsert') {
-          const query = db.from(op.table).upsert(op.rows || [], op.options || undefined);
+          let rowsToSend = op.rows || [];
+          if (op.table === 'inventory_daily' && rowsToSend.length > 1) {
+            const dedupedById = new Map();
+            rowsToSend.forEach(r => { if (r?.id) dedupedById.set(r.id, r); });
+            if (dedupedById.size) {
+              rowsToSend = [...dedupedById.values()];
+              op.rows = rowsToSend;
+            }
+          }
+          const effectiveOptions = op.table === 'stores' ? (op.options || { onConflict: 'name' }) : (op.options || undefined);
+          const query = db.from(op.table).upsert(rowsToSend, effectiveOptions);
           const { error } = await query;
           if (error) {
+            const errText = `${error.code || ''} ${error.message || ''} ${error.details || ''} ${error.hint || ''}`;
+            if (op.table === 'stores' && /23505|stores_name_key|duplicate key/i.test(errText)) {
+              const retryStores = await db.from('stores').upsert(rowsToSend, { onConflict: 'name' });
+              if (!retryStores.error) return true;
+            }
             // Defensive recovery for databases that still have legacy inventory_scope_check constraint
-            if (op.table === 'inventory' && /inventory_scope_check|scope_check/i.test(`${error.message || ''} ${error.details || ''}`)) {
-              const rowsWithScope = (op.rows || []).map(r => ({ ...r, scope: 'store' }));
-              const retry = await db.from(op.table).upsert(rowsWithScope, op.options || undefined);
+            if (op.table === 'inventory' && /inventory_scope_check|scope_check/i.test(errText)) {
+              const rowsWithScope = rowsToSend.map(r => ({ ...r, scope: 'store' }));
+              const retry = await db.from(op.table).upsert(rowsWithScope, effectiveOptions);
               if (!retry.error) return true;
             }
-            if (op.table === 'inventory_daily' && /inventory_daily_scope_check|scope_check/i.test(`${error.message || ''} ${error.details || ''}`)) {
-              const rowsWithScope = (op.rows || []).map(r => ({ ...r, scope: 'store' }));
-              const retry = await db.from(op.table).upsert(rowsWithScope, op.options || undefined);
+            if (op.table === 'inventory_daily' && /inventory_daily_scope_check|scope_check/i.test(errText)) {
+              const rowsWithScope = rowsToSend.map(r => ({ ...r, scope: 'store' }));
+              const retry = await db.from(op.table).upsert(rowsWithScope, effectiveOptions);
               if (!retry.error) return true;
             }
-            if (op.table === 'inventory_daily' && /event_id/i.test(`${error.message || ''} ${error.details || ''}`)) {
-              const rowsWithoutEventId = (op.rows || []).map(r => {
+            if (op.table === 'inventory_daily' && /event_id/i.test(errText) && !/23505|duplicate key/i.test(errText)) {
+              const rowsWithoutEventId = rowsToSend.map(r => {
                 const copy = { ...r };
                 delete copy.event_id;
                 return copy;
               });
-              const retry = await db.from(op.table).upsert(rowsWithoutEventId, op.options || undefined);
+              const retry = await db.from(op.table).upsert(rowsWithoutEventId, effectiveOptions);
               if (!retry.error) return true;
+              const retryErrText = `${retry.error.code || ''} ${retry.error.message || ''} ${retry.error.details || ''}`;
+              if (/23505|inventory_daily_inventory_date_uidx|inventory_daily_inventory_scope_date_uidx|duplicate key/i.test(retryErrText)) {
+                const resolvedNoEvent = await resolveInventoryDailyConflictRows(rowsWithoutEventId, retryErrText);
+                op.rows = resolvedNoEvent;
+                const retry2 = await db.from(op.table).upsert(resolvedNoEvent, effectiveOptions);
+                if (!retry2.error) return true;
+              }
+            }
+            // Auto-recovery for unique constraint conflict on inventory_daily (Toko vs Gudang same date, multi-device concurrent closing, or soft-deleted row)
+            if (op.table === 'inventory_daily' && /23505|inventory_daily_inventory_date_uidx|inventory_daily_inventory_scope_date_uidx|duplicate key/i.test(errText)) {
+              const resolvedRows = await resolveInventoryDailyConflictRows(rowsToSend, errText);
+              op.rows = resolvedRows;
+              const retry = await db.from(op.table).upsert(resolvedRows, effectiveOptions);
+              if (!retry.error) return true;
+              const secondErrText = `${retry.error.code || ''} ${retry.error.message || ''} ${retry.error.details || ''}`;
+              if (/23505|inventory_daily_inventory_date_uidx|duplicate key/i.test(secondErrText)) {
+                const detachedRows = resolvedRows.map(r => ({ ...r, inventory_id: null }));
+                op.rows = detachedRows;
+                const retryDetached = await db.from(op.table).upsert(detachedRows, effectiveOptions);
+                if (!retryDetached.error) return true;
+              }
             }
             throw error;
           }
@@ -6515,7 +6750,21 @@ NOTIFY pgrst, 'reload schema';`;
           const { error } = await query; if (error) throw error; return true;
         }
         if (op.kind === 'rpc') {
-          const { error } = await db.rpc(op.fn, op.args || {}); if (error) throw error; return true;
+          const { error } = await db.rpc(op.fn, op.args || {});
+          if (error) {
+            if (op.fn === 'update_inventory_stock_after_closing') {
+              if (/Bahan tidak ditemukan/i.test(error.message || '')) return true;
+              if (op.args?.target_inventory_id) {
+                const fallbackUpdate = await db.from('inventory').update({
+                  stock: Number(op.args.new_stock || 0),
+                  updated_at: op.args.target_updated_at || new Date().toISOString()
+                }).eq('id', op.args.target_inventory_id);
+                if (!fallbackUpdate.error) return true;
+              }
+            }
+            throw error;
+          }
+          return true;
         }
         throw new Error(`Jenis operasi durable tidak dikenal: ${op.kind}`);
       }
@@ -6539,7 +6788,17 @@ NOTIFY pgrst, 'reload schema';`;
             return;
           }
           const config = realtimeConfigFor(op.table); if (!config) return;
-          (op.rows || []).forEach(row => { try { const item = config.map(row); if (config.allow(item, row)) upsertLocalState(config.stateKey, item); else removeLocalState(config.stateKey, row.id); } catch (_) { } });
+          (op.rows || []).forEach(row => {
+            try {
+              const item = config.map(row);
+              if (config.allow(item, row)) {
+                if (op.table === 'inventory_daily') upsertDailyRecordLocal(item);
+                else upsertLocalState(config.stateKey, item);
+              } else {
+                removeLocalState(config.stateKey, row.id);
+              }
+            } catch (_) { }
+          });
           return;
         }
         if (op.kind === 'delete' && op.table === 'stores') {
@@ -6558,6 +6817,35 @@ NOTIFY pgrst, 'reload schema';`;
           }
           refreshStoresList();
           applyRoleUI();
+          return;
+        }
+        if (op.kind === 'update' && (op.table === 'inventory' || op.table === 'inventory_daily')) {
+          const targetId = (op.filters || []).find(f => f.type === 'eq' && f.column === 'id')?.value;
+          const stateKey = op.table === 'inventory' ? 'inventory' : 'inventoryDaily';
+          if (targetId && op.payload) {
+            if (op.payload.deleted_at) {
+              const existing = (state[stateKey] || []).find(item => item.id === targetId);
+              removeLocalState(stateKey, targetId);
+              if (isAdmin()) {
+                syncDeletedItemFromRealtime(op.table, {
+                  id: targetId,
+                  name: existing?.name || (op.table === 'inventory' ? 'Bahan' : 'Closing Bahan'),
+                  note: existing?.note || '',
+                  store: existing?.store || '',
+                  deleted_at: op.payload.deleted_at,
+                  deleted_by: op.payload.deleted_by || null
+                });
+              }
+            } else if (Object.prototype.hasOwnProperty.call(op.payload, 'deleted_at') && op.payload.deleted_at === null) {
+              syncDeletedItemFromRealtime(op.table, { id: targetId, deleted_at: null });
+            } else if (op.table === 'inventory' && Object.prototype.hasOwnProperty.call(op.payload, 'stock')) {
+              const item = (state.inventory || []).find(r => r.id === targetId);
+              if (item) {
+                item.stock = Number(op.payload.stock || 0);
+                if (op.payload.updated_at) item.updatedAt = op.payload.updated_at;
+              }
+            }
+          }
           return;
         }
         if (op.kind === 'update' && op.table === 'profiles') {
@@ -6609,8 +6897,17 @@ NOTIFY pgrst, 'reload schema';`;
       async function durableWrite(op) {
         const prepared = { ...op, id: op.id || uid(), scope: durableScopeKey(), createdAt: op.createdAt || new Date().toISOString() };
         if (!navigator.onLine) { await enqueueDurableOperation(prepared); return { queued: true }; }
-        try { await executeDurableOperation(prepared); return { queued: false }; }
-        catch (error) { if (retryableWriteError(error)) { await enqueueDurableOperation(prepared); return { queued: true, error }; } throw error; }
+        try {
+          await executeDurableOperation(prepared);
+          applyDurableOperationLocally(prepared);
+          state.updatedAt = new Date().toISOString();
+          renderWithoutViewportJump(() => renderAll());
+          scheduleLocalSnapshotSave(0);
+          return { queued: false };
+        } catch (error) {
+          if (retryableWriteError(error)) { await enqueueDurableOperation(prepared); return { queued: true, error }; }
+          throw error;
+        }
       }
       async function flushPendingOperations({ notify = false } = {}) {
         if (pendingSyncFlushRunning || !db || !currentSession || !navigator.onLine) return { synced: 0, pending: await updatePendingSyncUI() };
@@ -6679,7 +6976,10 @@ NOTIFY pgrst, 'reload schema';`;
         document.documentElement.dataset.theme = next;
         localStorage.setItem(THEME_KEY, next);
         updateThemeToggle();
-        requestAnimationFrame(renderChart);
+        requestAnimationFrame(() => {
+          if (activeView === 'dashboard') renderDashboard();
+          else renderChart();
+        });
       }
 
       function initStaticUI() {
@@ -6717,7 +7017,7 @@ NOTIFY pgrst, 'reload schema';`;
           currentSession = null;
           appInitializedForUserId = null;
           cloudInitialSyncCompleted = false;
-          state.transactions = []; state.inventory = []; state.events = []; state.employees = [];
+          state.stores = []; state.transactions = []; state.inventory = []; state.inventoryDaily = []; state.events = []; state.employees = [];
           state.payrollDaily = []; state.payrollAdvances = []; state.payrollMonthlyPayments = [];
           state.profiles = []; state.deletedItems = []; state.auditLogs = []; state.profile = null;
           renderAll();
@@ -6827,6 +7127,10 @@ NOTIFY pgrst, 'reload schema';`;
         document.querySelectorAll('[data-full-view]').forEach(node => node.hidden = !fullView);
         document.querySelectorAll('[data-admin-only]').forEach(node => node.hidden = !admin);
         document.querySelectorAll('[data-admin-write]').forEach(node => node.hidden = !admin);
+        if (el('backupBtn')) {
+          const backupCard = el('backupBtn').closest('.setting-box');
+          if (backupCard) backupCard.hidden = !admin;
+        }
 
         const roleLabel = admin ? 'Admin' : owner ? 'Owner' : 'Karyawan';
         const accessLabel = admin ? 'Semua toko' : owner ? (ownerStores.length ? `${ownerStoreText}` : 'Toko belum ditetapkan') : (employeeStore || 'Toko belum ditetapkan');
@@ -7216,6 +7520,7 @@ NOTIFY pgrst, 'reload schema';`;
         ['inventorySearch', 'inventoryStatusFilter', 'inventoryStoreFilter'].forEach(id => {
           if (el(id)) el(id).addEventListener('input', renderInventory);
         });
+        if (el('inventoryStatusFilter')) el('inventoryStatusFilter').addEventListener('change', renderInventory);
         if (el('materialsSearch')) el('materialsSearch').addEventListener('input', renderMaterials);
         if (el('inventoryDateFilter')) el('inventoryDateFilter').addEventListener('change', renderInventory);
         if (el('inventoryTodayBtn')) el('inventoryTodayBtn').addEventListener('click', () => changeInventoryDate(todayISO()));
@@ -7226,6 +7531,14 @@ NOTIFY pgrst, 'reload schema';`;
         if (el('closeWarehouseDailyRecapBtn')) el('closeWarehouseDailyRecapBtn').addEventListener('click', () => openDailyClosingModal('warehouse'));
         ['warehouseSearch', 'warehouseStatusFilter'].forEach(id => {
           if (el(id)) el(id).addEventListener('input', renderWarehouse);
+        });
+        if (el('warehouseStatusFilter')) el('warehouseStatusFilter').addEventListener('change', renderWarehouse);
+        let resizeChartTimer = null;
+        window.addEventListener('resize', () => {
+          clearTimeout(resizeChartTimer);
+          resizeChartTimer = setTimeout(() => {
+            if (activeView === 'dashboard' && !el('appShell')?.hidden && canViewAll()) renderDashboard();
+          }, 150);
         });
         if (el('warehouseDateFilter')) el('warehouseDateFilter').addEventListener('change', renderWarehouse);
         if (el('warehouseTodayBtn')) el('warehouseTodayBtn').addEventListener('click', () => changeWarehouseDate(todayISO()));
@@ -7432,22 +7745,24 @@ NOTIFY pgrst, 'reload schema';`;
         };
       }
       function rowToDailyRecord(row) {
-        let eventId = row.event_id || null;
+        const meta = parseDailyRecordIdMeta(row.id);
+        let eventId = row.event_id || meta?.eventId || null;
         if (!eventId && (row.id?.includes('-gudang') || row.note?.includes('[GUDANG]'))) {
           eventId = 'gudang';
         }
+        const inventoryId = inferDailyRowInventoryId(row);
         return {
           id: row.id,
-          inventoryId: row.inventory_id || null,
+          inventoryId,
           store: row.store,
           eventId: eventId,
           date: row.record_date,
           name: row.name,
           unit: row.unit,
-          openingStock: Number(row.opening_stock || 0),
-          stockIn: Number(row.stock_in || 0),
-          closingStock: row.closing_stock == null ? null : Number(row.closing_stock),
-          usedStock: Number(row.used_stock || 0),
+          openingStock: roundStock(row.opening_stock || 0),
+          stockIn: roundStock(row.stock_in || 0),
+          closingStock: row.closing_stock == null ? null : roundStock(row.closing_stock),
+          usedStock: roundStock(row.used_stock || 0),
           note: row.note || '',
           isClosed: !!row.is_closed,
           closedAt: row.closed_at || null,
@@ -7467,7 +7782,8 @@ NOTIFY pgrst, 'reload schema';`;
         const previous = state.inventoryDaily
           .filter(row => row.inventoryId === master.id && inScope(row) && row.isClosed && row.closingStock != null && row.date < date)
           .sort((a, b) => b.date.localeCompare(a.date) || String(b.closedAt || '').localeCompare(String(a.closedAt || '')))[0];
-        return previous ? Number(previous.closingStock || 0) : Number(master.stock || 0);
+        if (previous) return roundStock(previous.closingStock || 0);
+        return eventId === 'gudang' ? 0 : roundStock(master.stock || 0);
       }
 
       function createVirtualDailyRecord(master, date, eventId = null) {
@@ -7510,10 +7826,28 @@ NOTIFY pgrst, 'reload schema';`;
         el('dailyClosingRows').querySelectorAll('[data-daily-closing-row]').forEach(row => {
           const index = Number(row.dataset.dailyClosingRow); const record = activeClosingRows[index]; if (!record) return;
           const opening = Number(row.querySelector('[data-closing-open]').value || 0); const stockIn = Number(row.querySelector('[data-closing-in]').value || 0);
-          row.querySelector('[data-closing-end]').value = opening + stockIn;
+          row.querySelector('[data-closing-end]').value = roundStock(opening + stockIn);
         });
         clearFormWarnings(el('dailyClosingForm'));
         updateClosingUsagePreview();
+      }
+
+      function resolveExistingOrDeterministicDailyId(record, date, targetScope = null) {
+        const desiredScope = targetScope === 'gudang' ? 'gudang' : (targetScope || 'store');
+        const invId = record?.inventoryId || inferDailyRowInventoryId(record);
+        if (invId) {
+          const existing = (state.inventoryDaily || []).find(item =>
+            item &&
+            !item.isDraft &&
+            item.date === date &&
+            inferDailyRowScope(item) === desiredScope &&
+            (item.inventoryId === invId || inferDailyRowInventoryId(item) === invId)
+          );
+          if (existing?.id) return existing.id;
+          return deterministicDailyRecordId(invId, date, targetScope);
+        }
+        if (record?.id && !record.isDraft) return record.id;
+        return uid() + (targetScope === 'gudang' ? '-gudang' : '');
       }
 
       function openDailyClosingModal(context = 'store') {
@@ -7526,7 +7860,7 @@ NOTIFY pgrst, 'reload schema';`;
         const targetScope = warehouseMode ? 'gudang' : null;
         const rows = dailyRowsForDisplay(date, store, targetScope).sort((a, b) => a.name.localeCompare(b.name));
         if (!rows.length) return toast(warehouseMode ? 'Belum ada nama bahan pada gudang toko ini. Tambahkan nama bahan melalui menu Daftar Bahan terlebih dahulu.' : 'Belum ada nama bahan pada toko ini. Tambahkan nama bahan terlebih dahulu.');
-        activeClosingRows = rows.map(row => row.isDraft ? { ...row, id: uid() + (warehouseMode ? '-gudang' : '') } : row);
+        activeClosingRows = rows.map(row => row.isDraft ? { ...row, id: resolveExistingOrDeterministicDailyId(row, date, targetScope) } : row);
         clearFormWarnings(el('dailyClosingForm'));
         el('dailyClosingStore').value = store;
         el('dailyClosingDate').value = date;
@@ -7549,7 +7883,7 @@ NOTIFY pgrst, 'reload schema';`;
           const opening = Number(openInput?.value || 0);
           const stockIn = Number(inInput?.value || 0);
           const closing = Number(endInput?.value || 0);
-          const used = Math.max(0, opening + stockIn - closing);
+          const used = roundStock(Math.max(0, roundStock(opening + stockIn) - closing));
           const target = row.querySelector('[data-closing-used]');
           if (target) {
             target.textContent = number(used);
@@ -7565,20 +7899,25 @@ NOTIFY pgrst, 'reload schema';`;
         if (!canEditInventory()) return;
         const store = el('dailyClosingStore').value;
         const date = el('dailyClosingDate').value;
-        const eventId = warehouseMode ? 'gudang' : (el('dailyClosingEventId').value || null);
+        const targetScope = warehouseMode ? 'gudang' : (el('dailyClosingEventId').value || null);
         if (!store || date > todayISO()) return toast('Pilih cabang dan tanggal hari ini atau tanggal sebelumnya untuk menyimpan closing.');
         const validation = validateFormFields(el('dailyClosingForm'), { message: 'Lengkapi stok akhir seluruh bahan sebelum menyimpan closing.' });
         if (!validation.valid) return;
-        const now = new Date().toISOString(); const updates = []; const stockUpdates = [];
+        const now = new Date().toISOString(); const updatesById = new Map(); const stockUpdates = [];
         for (const rowEl of el('dailyClosingRows').querySelectorAll('[data-daily-closing-row]')) {
           const record = activeClosingRows[Number(rowEl.dataset.dailyClosingRow)]; if (!record) continue;
-          const openingStock = Number(rowEl.querySelector('[data-closing-open]').value); const stockIn = Number(rowEl.querySelector('[data-closing-in]').value || 0); const closingStock = Number(rowEl.querySelector('[data-closing-end]').value); const available = openingStock + stockIn;
+          const openingStock = roundStock(Number(rowEl.querySelector('[data-closing-open]').value));
+          const stockIn = roundStock(Number(rowEl.querySelector('[data-closing-in]').value || 0));
+          const closingStock = roundStock(Number(rowEl.querySelector('[data-closing-end]').value));
+          const available = roundStock(openingStock + stockIn);
           if (!Number.isFinite(openingStock) || openingStock < 0 || !Number.isFinite(stockIn) || stockIn < 0 || !Number.isFinite(closingStock) || closingStock < 0) return toast(`Periksa angka pada bahan ${record.name}.`);
           if (closingStock > available) { const closingInput = rowEl.querySelector('[data-closing-end]'); markFieldWarning(closingInput, `Stok akhir tidak boleh melebihi stok tersedia ${number(available)}.`); closingInput.focus(); return toast(`Stok akhir ${record.name} melebihi stok tersedia. Tambahkan jumlah pada Stok Masuk.`); }
-          const usedStock = Math.max(0, available - closingStock);
+          const usedStock = roundStock(Math.max(0, available - closingStock));
           const userNote = rowEl.querySelector('[data-closing-note]').value.trim();
-          updates.push(dailyRecordToRow({
+          const resolvedId = resolveExistingOrDeterministicDailyId(record, date, targetScope);
+          const rowPayload = dailyRecordToRow({
             ...record,
+            id: resolvedId,
             store,
             eventId: warehouseMode ? 'gudang' : null,
             openingStock,
@@ -7591,12 +7930,14 @@ NOTIFY pgrst, 'reload schema';`;
             closedAt: now,
             closedBy: currentSession?.user?.id,
             updatedAt: now
-          }));
+          });
+          updatesById.set(rowPayload.id, rowPayload);
           if (!warehouseMode && record.inventoryId) {
             const hasLaterClosing = state.inventoryDaily.some(item => item.inventoryId === record.inventoryId && !item.eventId && item.isClosed && item.date > date);
             if (!hasLaterClosing) stockUpdates.push({ id: record.inventoryId, stock: closingStock });
           }
         }
+        const updates = [...updatesById.values()];
         const button = event.submitter; setButtonBusy(button, true, 'Menyimpan…');
         try {
           const steps = [
@@ -7873,7 +8214,7 @@ NOTIFY pgrst, 'reload schema';`;
 
           const profilesPromise = isAdmin()
             ? fetchAllCloudRows(() => db.from('profiles').select('user_id,email,role,branch,branches,created_at').order('created_at', { ascending: true }).order('user_id', { ascending: true }))
-            : Promise.resolve({ data: [state.profile], error: null });
+            : Promise.resolve({ data: state.profile ? [state.profile] : [], error: null });
           const deletedItemsPromise = isAdmin()
             ? fetchAllCloudRows(() => db.from('deleted_items').select('*').order('deleted_at', { ascending: false }).order('id', { ascending: true }))
             : Promise.resolve({ data: [], error: null });
@@ -7913,8 +8254,8 @@ NOTIFY pgrst, 'reload schema';`;
           }
 
           if (Array.isArray(inventoryResult.data)) state.inventory = inventoryResult.data.map(rowToInventory);
-          if (Array.isArray(effectiveDailyResult.data)) state.inventoryDaily = effectiveDailyResult.data.map(rowToDailyRecord);
-          if (Array.isArray(profilesResult.data)) state.profiles = profilesResult.data;
+          if (Array.isArray(effectiveDailyResult.data)) state.inventoryDaily = dedupeInventoryDailyRecords(effectiveDailyResult.data.map(rowToDailyRecord));
+          if (Array.isArray(profilesResult.data)) state.profiles = profilesResult.data.filter(Boolean);
           if (Array.isArray(deletedItemsResult.data)) state.deletedItems = deletedItemsResult.data;
           if (Array.isArray(auditLogsResult.data)) {
             state.auditLogs = [...auditLogsResult.data].sort((a, b) =>
@@ -7931,7 +8272,7 @@ NOTIFY pgrst, 'reload schema';`;
             const missingInCloud = localCustom.filter(name => !cloudNames.has(name) && !DEFAULT_STORES.includes(name) && !deleted.includes(name));
             if (missingInCloud.length > 0 && db && navigator.onLine) {
               const newRows = missingInCloud.map(name => storeToRow({ id: uid(), name, createdAt: new Date().toISOString() }));
-              db.from('stores').upsert(newRows).then(({ error }) => {
+              db.from('stores').upsert(newRows, { onConflict: 'name' }).then(({ error }) => {
                 if (!error) {
                   newRows.forEach(r => upsertLocalState('stores', rowToStore(r), 'name'));
                   refreshStoresList();
@@ -8139,7 +8480,12 @@ NOTIFY pgrst, 'reload schema';`;
             if (row.deleted_at) syncDeletedItemFromRealtime(table, row);
           } else {
             const item = config.map(row);
-            if (config.allow(item, row)) upsertLocalState(config.stateKey, item); else removeLocalState(config.stateKey, row.id);
+            if (config.allow(item, row)) {
+              if (table === 'inventory_daily') upsertDailyRecordLocal(item);
+              else upsertLocalState(config.stateKey, item);
+            } else {
+              removeLocalState(config.stateKey, row.id);
+            }
             syncDeletedItemFromRealtime(table, row);
           }
           state.updatedAt = new Date().toISOString();
@@ -8340,12 +8686,21 @@ NOTIFY pgrst, 'reload schema';`;
           return;
         }
         container.innerHTML = stores.map(store => {
-          const storeMaterials = state.inventory.filter(i => i.store === store);
+          const storeMaterials = state.inventory.filter(i => !i.eventId && i.store === store);
           const lowCount = storeMaterials.filter(i => Number(i.stock || 0) <= Number(i.min || 0)).length;
-          const dailyStore = state.inventoryDaily.filter(r => r.store === store && r.date === date);
-          const closedCount = dailyStore.filter(r => r.isClosed).length;
-          const isClosed = dailyStore.length > 0 && closedCount === dailyStore.length;
-          return `<div class="store-status-card"><div class="store-status-info"><span class="store-status-name">🏪 ${escapeHtml(store)}</span><span class="store-status-sub">${storeMaterials.length} bahan terdaftar • ${lowCount ? `<strong style="color:var(--red)">${lowCount} bahan perlu restok</strong>` : '<span style="color:var(--green)">Semua stok aman</span>'}</span></div><div class="store-status-badges"><span class="badge ${isClosed ? 'badge-ok' : dailyStore.length ? 'badge-low' : 'badge-soft'}">${isClosed ? '✓ Sudah Closing' : dailyStore.length ? '⏳ Belum Closing' : 'Belum Diclosing'}</span></div></div>`;
+          const tokoRows = dailyRowsForDisplay(date, store, null);
+          const tokoClosedCount = tokoRows.filter(r => r.isClosed).length;
+          const isTokoClosed = tokoRows.length > 0 && tokoClosedCount === tokoRows.length;
+          const gudangRows = dailyRowsForDisplay(date, store, 'gudang');
+          const gudangClosedCount = gudangRows.filter(r => r.isClosed).length;
+          const isGudangClosed = gudangRows.length > 0 && gudangClosedCount === gudangRows.length;
+          const tokoBadge = !tokoRows.length
+            ? '<span class="badge badge-soft">Belum Ada Bahan</span>'
+            : `<span class="badge ${isTokoClosed ? 'badge-ok' : tokoClosedCount ? 'badge-low' : 'badge-soft'}">${isTokoClosed ? '✓ Toko Closing' : tokoClosedCount ? `⏳ Toko ${tokoClosedCount}/${tokoRows.length}` : 'Toko Belum Closing'}</span>`;
+          const gudangBadge = !gudangRows.length
+            ? ''
+            : `<span class="badge ${isGudangClosed ? 'badge-ok' : gudangClosedCount ? 'badge-low' : 'badge-soft'}">${isGudangClosed ? '✓ Gudang Closing' : gudangClosedCount ? `⏳ Gudang ${gudangClosedCount}/${gudangRows.length}` : 'Gudang Belum Closing'}</span>`;
+          return `<div class="store-status-card"><div class="store-status-info"><span class="store-status-name">🏪 ${escapeHtml(store)}</span><span class="store-status-sub">${storeMaterials.length} bahan terdaftar • ${lowCount ? `<strong style="color:var(--red)">${lowCount} bahan perlu restok</strong>` : '<span style="color:var(--green)">Semua stok aman</span>'}</span></div><div class="store-status-badges" style="display:flex;flex-wrap:wrap;gap:6px;justify-content:flex-end">${tokoBadge}${gudangBadge}</div></div>`;
         }).join('');
       }
 
@@ -8451,7 +8806,7 @@ NOTIFY pgrst, 'reload schema';`;
 
       function renderInventory() {
         const branch = employeeBranch();
-        if (isEmployee() && !branch) {
+        if (!canViewAll() && !branch) {
           if (el('dailyRecapSummary')) el('dailyRecapSummary').innerHTML = '';
           if (el('inventoryTable')) el('inventoryTable').innerHTML = emptyState('Cabang belum ditetapkan', 'Admin harus memilih satu cabang untuk akun ini sebelum closing bahan dapat digunakan.');
           if (el('inventoryClosingDetails')) el('inventoryClosingDetails').innerHTML = emptyState('Belum dapat menampilkan closing', 'Cabang akun belum ditetapkan.');
@@ -8480,7 +8835,7 @@ NOTIFY pgrst, 'reload schema';`;
 
       function renderWarehouse() {
         const branch = employeeBranch();
-        if (isEmployee() && !branch) {
+        if (!canViewAll() && !branch) {
           if (el('warehouseDailyRecapSummary')) el('warehouseDailyRecapSummary').innerHTML = '';
           if (el('warehouseTable')) el('warehouseTable').innerHTML = emptyState('Cabang belum ditetapkan', 'Admin harus memilih satu cabang untuk akun ini sebelum closing bahan gudang dapat digunakan.');
           if (el('warehouseClosingDetails')) el('warehouseClosingDetails').innerHTML = emptyState('Belum dapat menampilkan closing gudang', 'Cabang akun belum ditetapkan.');
@@ -8526,7 +8881,7 @@ NOTIFY pgrst, 'reload schema';`;
         const editable = isAdmin();
         const exactStore = store && store !== 'all';
         const rows = state.inventory.filter(item => {
-          if (item.eventId) return false;
+          if (item.eventId || !canAccessStore(item.store)) return false;
           const matchesStore = store === 'all' || !store || item.store === store;
           const matchesQuery = !query || item.name.toLowerCase().includes(query);
           return matchesStore && matchesQuery;
@@ -8589,8 +8944,8 @@ NOTIFY pgrst, 'reload schema';`;
       }
 
       function renderInventoryClosingDetails(date, store) {
-        const rows = state.inventoryDaily.filter(row => !row.eventId && row.date === date && (store === 'all' || !store || row.store === store) && row.isClosed && row.usedStock > 0).map(dailyRecordWithCurrentMaster).sort((a, b) => a.store.localeCompare(b.store) || a.name.localeCompare(b.name));
-        const closedAny = state.inventoryDaily.some(row => !row.eventId && row.date === date && (store === 'all' || !store || row.store === store) && row.isClosed);
+        const rows = state.inventoryDaily.filter(row => !row.eventId && canAccessStore(row.store) && row.date === date && (store === 'all' || !store || row.store === store) && row.isClosed && row.usedStock > 0).map(dailyRecordWithCurrentMaster).sort((a, b) => a.store.localeCompare(b.store) || a.name.localeCompare(b.name));
+        const closedAny = state.inventoryDaily.some(row => !row.eventId && canAccessStore(row.store) && row.date === date && (store === 'all' || !store || row.store === store) && row.isClosed);
         if (el('inventoryClosingDetails')) {
           if (!rows.length) { el('inventoryClosingDetails').innerHTML = emptyState(closedAny ? 'Tidak ada bahan yang terpakai' : 'Closing belum dilakukan', closedAny ? 'Semua bahan tercatat tanpa pemakaian pada tanggal ini.' : 'Lakukan closing untuk menghasilkan detail bahan yang dipakai.'); return; }
           el('inventoryClosingDetails').innerHTML = `<table><thead><tr><th>Toko</th><th>Nama Bahan</th><th>Satuan</th><th>Stok Awal</th><th>Stok Masuk</th><th>Stok Akhir</th><th>Jumlah Terpakai</th><th>Keterangan</th></tr></thead><tbody>${rows.map(row => `<tr><td><strong>${escapeHtml(row.store)}</strong></td><td><strong>${escapeHtml(row.name)}</strong></td><td>${escapeHtml(row.unit || 'unit')}</td><td>${number(row.openingStock)}</td><td>${number(row.stockIn)}</td><td>${number(row.closingStock)}</td><td><strong class="used-value">${number(row.usedStock)} ${escapeHtml(row.unit || 'unit')}</strong></td><td class="muted">${escapeHtml(row.note || '-')}</td></tr>`).join('')}</tbody></table>`;
@@ -8598,8 +8953,8 @@ NOTIFY pgrst, 'reload schema';`;
       }
 
       function renderWarehouseClosingDetails(date, store) {
-        const rows = state.inventoryDaily.filter(row => row.eventId === 'gudang' && row.date === date && (store === 'all' || !store || row.store === store) && row.isClosed && row.usedStock > 0).map(dailyRecordWithCurrentMaster).sort((a, b) => a.store.localeCompare(b.store) || a.name.localeCompare(b.name));
-        const closedAny = state.inventoryDaily.some(row => row.eventId === 'gudang' && row.date === date && (store === 'all' || !store || row.store === store) && row.isClosed);
+        const rows = state.inventoryDaily.filter(row => row.eventId === 'gudang' && canAccessStore(row.store) && row.date === date && (store === 'all' || !store || row.store === store) && row.isClosed && row.usedStock > 0).map(dailyRecordWithCurrentMaster).sort((a, b) => a.store.localeCompare(b.store) || a.name.localeCompare(b.name));
+        const closedAny = state.inventoryDaily.some(row => row.eventId === 'gudang' && canAccessStore(row.store) && row.date === date && (store === 'all' || !store || row.store === store) && row.isClosed);
         if (el('warehouseClosingDetails')) {
           if (!rows.length) {
             el('warehouseClosingDetails').innerHTML = emptyState(closedAny ? 'Tidak ada bahan gudang yang keluar' : 'Closing gudang belum dilakukan', closedAny ? 'Semua bahan gudang tercatat tanpa pengeluaran pada tanggal ini.' : 'Lakukan closing gudang untuk menghasilkan detail bahan yang keluar.');
@@ -8667,6 +9022,7 @@ NOTIFY pgrst, 'reload schema';`;
             kind: 'upsert',
             table: 'stores',
             rows: [storeToRow(newStoreObj)],
+            options: { onConflict: 'name' },
             label: 'Toko Baru'
           });
           if (!result.queued) await settleAfterWrite();
@@ -8865,10 +9221,11 @@ NOTIFY pgrst, 'reload schema';`;
       function renderProfiles({ force = false } = {}) {
         if (!canViewAll() || !el('profilesTable')) return;
         if (!force && document.activeElement && el('profilesTable').contains(document.activeElement)) return;
-        if (!state.profiles.length) { el('profilesTable').innerHTML = emptyState('Belum ada profil akun', 'Sinkronkan ulang setelah membuat pengguna di Supabase Authentication.'); return; }
+        const validProfiles = (state.profiles || []).filter(Boolean);
+        if (!validProfiles.length) { el('profilesTable').innerHTML = emptyState('Belum ada profil akun', 'Sinkronkan ulang setelah membuat pengguna di Supabase Authentication.'); return; }
         const editable = isAdmin();
         const sortedEvents = activeEvents().slice().sort((a, b) => b.eventDate.localeCompare(a.eventDate));
-        el('profilesTable').innerHTML = `<table><thead><tr><th>Email</th><th>Peran</th><th>Akses Toko/Event</th><th>Dibuat</th>${editable ? '<th>Aksi</th>' : ''}</tr></thead><tbody>${state.profiles.map(profile => {
+        el('profilesTable').innerHTML = `<table><thead><tr><th>Email</th><th>Peran</th><th>Akses Toko</th><th>Dibuat</th>${editable ? '<th>Aksi</th>' : ''}</tr></thead><tbody>${validProfiles.map(profile => {
           const role = profile.role || 'employee';
           const isProfileAdmin = role === 'admin';
           const isProfileOwner = role === 'owner';
@@ -8877,35 +9234,59 @@ NOTIFY pgrst, 'reload schema';`;
           const assignedEvent = profile.event_id ? eventById(profile.event_id) : null;
           const roleLabel = isProfileAdmin ? 'Admin' : isProfileOwner ? 'Owner' : isProfileEventEmployee ? 'Karyawan Event' : 'Karyawan';
           const profileStores = profileBranches(profile);
-          const accessLabel = isProfileAdmin ? 'Semua toko dan event' : isProfileOwner ? (profileStores.length ? profileStores.join(', ') : 'Toko belum ditetapkan') : isProfileEventEmployee ? (assignedEvent?.name || 'Event belum ditetapkan') : (profile.branch || 'Toko belum ditetapkan');
+          const accessLabel = isProfileAdmin ? 'Semua toko' : isProfileOwner ? (profileStores.length ? profileStores.join(', ') : 'Toko belum ditetapkan') : isProfileEventEmployee ? (assignedEvent?.name || 'Event belum ditetapkan') : (profile.branch || 'Toko belum ditetapkan');
           const availableStores = [...new Set([...STORES, profile.branch].filter(Boolean))];
           const branchOptions = `<option value="">Pilih satu toko</option>` + availableStores.map(store => `<option value="${escapeHtml(store)}" ${profile.branch === store ? 'selected' : ''}>${escapeHtml(store)}</option>`).join('');
           const availableOwnerStores = [...new Set([...STORES, ...profileStores].filter(Boolean))];
           const ownerOptions = availableOwnerStores.map(store => `<label class="owner-store-option"><input type="checkbox" data-owner-branch-user="${profile.user_id}" value="${escapeHtml(store)}" ${profileStores.includes(store) ? 'checked' : ''}><span>${escapeHtml(store)}</span></label>`).join('');
           const assignedArchived = assignedEvent?.archivedAt ? `<option value="${assignedEvent.id}" selected>${escapeHtml(assignedEvent.name)} — Diarsipkan</option>` : '';
           const eventOptions = `<option value="">Pilih satu event</option>` + assignedArchived + sortedEvents.map(item => `<option value="${item.id}" ${profile.event_id === item.id ? 'selected' : ''}>${escapeHtml(item.name)}${item.store ? ` — ${escapeHtml(item.store)}` : ''} — ${formatDate(item.eventDate)}</option>`).join('');
-          const helpText = isProfileAdmin ? 'Admin dapat membuka dan mengubah semua data.' : isProfileOwner ? (profileStores.length ? `Owner dapat melihat ${profileStores.length} toko dan seluruh data event tanpa mengubah data.` : 'Owner dapat melihat seluruh data event. Pilih minimal satu toko untuk akses data toko.') : isProfileEventEmployee ? (assignedEvent ? `Karyawan Event hanya dapat membuka dan closing Rekapan Bahan event ${escapeHtml(assignedEvent.name)}.` : 'Pilih tepat satu event untuk akun Karyawan Event.') : profile.branch ? `Karyawan hanya dapat membuka Rekapan Bahan cabang ${escapeHtml(profile.branch)}.` : 'Pilih tepat satu toko untuk akun Karyawan.';
+          const helpText = isProfileAdmin ? 'Admin dapat membuka dan mengubah semua data.' : isProfileOwner ? (profileStores.length ? `Owner dapat melihat ${profileStores.length} toko dalam mode hanya lihat.` : 'Pilih minimal satu toko untuk akses data toko.') : isProfileEventEmployee ? (assignedEvent ? `Karyawan Event hanya dapat membuka dan closing Rekapan Bahan event ${escapeHtml(assignedEvent.name)}.` : 'Ubah peran ke Karyawan lalu pilih cabang toko.') : profile.branch ? `Karyawan dapat membuka dan closing Rekapan Bahan Toko & Gudang cabang ${escapeHtml(profile.branch)}.` : 'Pilih tepat satu toko untuk akun Karyawan.';
           const warning = (isProfileOwner && !profileStores.length) || (isProfileEmployee && !profile.branch) || (isProfileEventEmployee && !profile.event_id);
           const badgeClass = isProfileAdmin ? 'role-admin' : isProfileOwner ? 'role-owner' : isProfileEventEmployee ? 'role-event-employee' : 'role-employee';
+          const showEventRoleOption = isProfileEventEmployee || sortedEvents.length > 0;
           if (!editable) {
             return `<tr><td><strong>${escapeHtml(profile.email || '-')}</strong>${profile.user_id === state.profile?.user_id ? '<br><small class="muted">Akun Anda</small>' : ''}</td><td><span class="role-badge ${badgeClass}">${roleLabel}</span></td><td><strong>${escapeHtml(accessLabel)}</strong><br><small class="muted">${helpText}</small></td><td>${profile.created_at ? new Intl.DateTimeFormat('id-ID', { day: '2-digit', month: 'short', year: 'numeric' }).format(new Date(profile.created_at)) : '-'}</td></tr>`;
           }
-          return `<tr data-access-row="${profile.user_id}"><td><strong>${escapeHtml(profile.email || '-')}</strong>${profile.user_id === state.profile?.user_id ? '<br><small class="muted">Akun Anda</small>' : ''}</td><td><select class="select role-select" data-role-user="${profile.user_id}" data-original-role="${role}"><option value="admin" ${isProfileAdmin ? 'selected' : ''}>Admin</option><option value="owner" ${isProfileOwner ? 'selected' : ''}>Owner</option><option value="employee" ${isProfileEmployee ? 'selected' : ''}>Karyawan</option><option value="event_employee" ${isProfileEventEmployee ? 'selected' : ''}>Karyawan Event</option></select></td><td><div class="owner-store-picker" data-owner-store-picker ${isProfileOwner ? '' : 'hidden'}>${ownerOptions}</div><select class="select branch-select" data-branch-user="${profile.user_id}" data-original-branch="${escapeHtml(profile.branch || '')}" ${isProfileEmployee ? '' : 'hidden disabled'}>${branchOptions}</select><select class="select event-access-select" data-event-access-user="${profile.user_id}" ${isProfileEventEmployee ? '' : 'hidden disabled'}>${eventOptions}</select><small class="${warning ? 'danger-text' : 'muted'} owner-store-summary" data-access-help>${helpText}</small></td><td>${profile.created_at ? new Intl.DateTimeFormat('id-ID', { day: '2-digit', month: 'short', year: 'numeric' }).format(new Date(profile.created_at)) : '-'}</td><td><button class="btn btn-primary" type="button" data-save-access="${profile.user_id}">Simpan Akses</button></td></tr>`;
+          return `<tr data-access-row="${profile.user_id}"><td><strong>${escapeHtml(profile.email || '-')}</strong>${profile.user_id === state.profile?.user_id ? '<br><small class="muted">Akun Anda</small>' : ''}</td><td><select class="select role-select" data-role-user="${profile.user_id}" data-original-role="${role}"><option value="admin" ${isProfileAdmin ? 'selected' : ''}>Admin</option><option value="owner" ${isProfileOwner ? 'selected' : ''}>Owner</option><option value="employee" ${isProfileEmployee ? 'selected' : ''}>Karyawan</option>${showEventRoleOption ? `<option value="event_employee" ${isProfileEventEmployee ? 'selected' : ''}>Karyawan Event</option>` : ''}</select></td><td><div class="owner-store-picker" data-owner-store-picker ${isProfileOwner ? '' : 'hidden'}>${ownerOptions}</div><select class="select branch-select" data-branch-user="${profile.user_id}" data-original-branch="${escapeHtml(profile.branch || '')}" ${isProfileEmployee ? '' : 'hidden disabled'}>${branchOptions}</select><select class="select event-access-select" data-event-access-user="${profile.user_id}" ${isProfileEventEmployee ? '' : 'hidden disabled'}>${eventOptions}</select><small class="${warning ? 'danger-text' : 'muted'} owner-store-summary" data-access-help>${helpText}</small></td><td>${profile.created_at ? new Intl.DateTimeFormat('id-ID', { day: '2-digit', month: 'short', year: 'numeric' }).format(new Date(profile.created_at)) : '-'}</td><td><button class="btn btn-primary" type="button" data-save-access="${profile.user_id}">Simpan Akses</button></td></tr>`;
         }).join('')}</tbody></table>`;
       }
 
       async function softDeleteRow(table, id) {
         const payload = { deleted_at: new Date().toISOString(), deleted_by: currentSession?.user?.id || null };
-        const { error } = await db.from(table).update(payload).eq('id', id).is('deleted_at', null);
-        if (error) throw error;
+        await durableWrite({
+          kind: 'update',
+          table,
+          payload,
+          filters: [
+            { type: 'eq', column: 'id', value: id },
+            { type: 'is', column: 'deleted_at', value: null }
+          ],
+          label: 'Hapus data ke Sampah'
+        });
       }
       async function restoreSoftDeleted(table, id) {
+        let restored = false;
         try {
           const { error } = await db.rpc('restore_soft_deleted', { target_table: table, target_id: id });
           if (error) throw error;
+          restored = true;
         } catch (rpcError) {
           const { error: directError } = await db.from(table).update({ deleted_at: null, deleted_by: null }).eq('id', id);
-          if (directError) throw rpcError || directError;
+          if (!directError) {
+            restored = true;
+          } else if (table === 'inventory_daily' && /23505|inventory_daily_inventory_date_uidx|inventory_daily_inventory_scope_date_uidx|duplicate key/i.test(`${directError.code || ''} ${directError.message || ''} ${rpcError?.message || ''}`)) {
+            const { error: detachError } = await db.from(table).update({ deleted_at: null, deleted_by: null, inventory_id: null }).eq('id', id);
+            if (detachError) throw detachError;
+            restored = true;
+          } else {
+            throw rpcError || directError;
+          }
+        }
+        if (restored) {
+          syncDeletedItemFromRealtime(table, { id, deleted_at: null });
+          renderSafetyPanels();
+          await loadCloudData(true);
         }
       }
       const SAFETY_TABLE_LABELS = { transactions: 'Transaksi', inventory: 'Daftar Bahan', inventory_daily: 'Rekapan Bahan', events: 'Event', event_material_catalog: 'Master Bahan Event', employees: 'Karyawan', payroll: 'Payroll', payroll_daily: 'Gaji Harian', payroll_advances: 'Kasbon', payroll_monthly_payments: 'Gaji Bulanan' };
@@ -9065,7 +9446,7 @@ NOTIFY pgrst, 'reload schema';`;
       function setCloudStatus(status, text) { if (el('cloudPill')) el('cloudPill').className = `cloud-pill ${status}`; if (el('cloudStatusText')) el('cloudStatusText').textContent = text; }
       function showSyncError(error) { const message = friendlyError(error); setCloudStatus('error', 'Gagal sinkron'); if (el('syncBanner')) { el('syncBanner').textContent = message; el('syncBanner').hidden = false; } toast(message); }
       function hideSyncError() { if (el('syncBanner')) { el('syncBanner').hidden = true; el('syncBanner').textContent = ''; } }
-      function friendlyError(error) { const message = String(error?.message || error || 'Terjadi kesalahan.'); if (/exceed(?:ed)?[_\s-]*egress|egress quota|service for this project is restricted/i.test(message)) return 'Kuota egress Supabase sudah terlampaui sehingga API proyek sedang dibatasi. Data tidak hilang. Pulihkan layanan dari Billing Supabase (upgrade paket / matikan Spend Cap jika tersedia) atau tunggu reset billing cycle. Versi web terbaru sudah dioptimalkan agar tidak mengunduh ulang seluruh database setiap 30 detik.'; if (/store_check|scope_check|inventory_scope_check|profiles_branch_check|profiles_branches_check|store.*check constraint|scope.*check constraint/i.test(message)) return 'Database Supabase masih membatasi nama toko/bahan lama (constraint). Jalankan SQL perbaikan pada menu Cloud & Pengaturan / Supabase SQL Editor agar toko baru dapat digunakan.';
+      function friendlyError(error) { const message = String(error?.message || error || 'Terjadi kesalahan.'); if (/exceed(?:ed)?[_\s-]*egress|egress quota|service for this project is restricted/i.test(message)) return 'Kuota egress Supabase sudah terlampaui sehingga API proyek sedang dibatasi. Data tidak hilang. Pulihkan layanan dari Billing Supabase (upgrade paket / matikan Spend Cap jika tersedia) atau tunggu reset billing cycle. Versi web terbaru sudah dioptimalkan agar tidak mengunduh ulang seluruh database setiap 30 detik.'; if (/inventory_daily_inventory_date_uidx|inventory_daily_inventory_scope_date_uidx/i.test(message)) return 'Data closing untuk bahan dan tanggal tersebut sudah tercatat. Tekan tombol Refresh lalu simpan kembali untuk memperbarui closing, atau jalankan SQL perbaikan terbaru di Supabase.'; if (/stores_name_key/i.test(message)) return 'Nama toko tersebut sudah terdaftar di database.'; if (/store_check|scope_check|inventory_scope_check|profiles_branch_check|profiles_branches_check|store.*check constraint|scope.*check constraint/i.test(message)) return 'Database Supabase masih membatasi nama toko/bahan lama (constraint). Jalankan SQL perbaikan pada menu Cloud & Pengaturan / Supabase SQL Editor agar toko baru dapat digunakan.';
         if (/payment_method.*schema cache|schema cache.*payment_method|Could not find the ['"]payment_method['"] column/i.test(message)) return 'Kolom metode pembayaran belum aktif di Supabase. Jalankan file fix_payment_method.sql, tunggu beberapa detik, lalu muat ulang halaman.'; if (/Invalid login credentials/i.test(message)) return 'Email atau password salah.'; if (/Email not confirmed/i.test(message)) return 'Email belum dikonfirmasi.'; if (/Failed to fetch|NetworkError|fetch/i.test(message)) return 'Tidak dapat terhubung ke Supabase. Periksa internet, Project URL, dan publishable key.'; if (/payroll_advances.*schema cache|Could not find the table ['"]?public\.payroll_advances|relation .*payroll_advances.* does not exist/i.test(message)) return 'Tabel Kasbon Karyawan belum aktif di Supabase. Jalankan file update_gaji_kasbon.sql, tunggu beberapa detik, lalu refresh data.'; if (/Gaji bersih terakhir belum tersedia/i.test(message)) return 'Kasbon belum dapat disimpan karena gaji bersih terakhir karyawan belum tersedia.'; if (/Total kasbon melebihi gaji bersih terakhir/i.test(message)) return 'Total kasbon melebihi batas gaji bersih terakhir karyawan.'; if (/payroll_monthly_payments.*schema cache|Could not find the table ['"]?public\.payroll_monthly_payments|relation .*payroll_monthly_payments.* does not exist/i.test(message)) return 'Tabel Rekapan Gaji Bulanan belum aktif di Supabase. Jalankan file update_gaji_karyawan_lengkap.sql, tunggu beberapa detik, lalu refresh data.'; if (/extra_wage|extra_wage_note/i.test(message)) return 'Kolom Tambahan Gaji belum aktif di Supabase. Jalankan SQL pembaruan tambahan gaji yang disertakan, tunggu beberapa detik, lalu refresh data.'; if (/attribute_status|late_deduction|attribute_deduction|net_wage/i.test(message)) return 'Kolom potongan otomatis gaji harian belum aktif. Jalankan SQL terbaru pada halaman pengaturan koneksi, tunggu beberapa detik, lalu refresh data.'; if (/employees.*schema cache|payroll_daily.*schema cache|Could not find the table ['"]?public\.(employees|payroll_daily)|relation .*(employees|payroll_daily).* does not exist/i.test(message)) return 'Tabel Gaji Harian belum aktif di Supabase. Jalankan file update_gaji_karyawan_lengkap.sql, tunggu beberapa detik, lalu refresh data.'; if (/relation .* does not exist|Could not find the table|column .* does not exist/i.test(message)) return 'Struktur Supabase belum diperbarui. Jalankan SQL terbaru yang tersedia pada halaman pengaturan koneksi.'; if (/row-level security|permission denied|policy/i.test(message)) return 'Akses database ditolak. Jalankan SQL terbaru agar aturan Admin, Owner, Karyawan, dan Karyawan Event aktif dengan benar.'; if (/JWT|apikey|API key|Unauthorized/i.test(message)) return 'Publishable key tidak valid atau sudah berubah.'; return message; }
 
       function downloadFile(name, content, type) { const blob = new Blob([content], { type }); const url = URL.createObjectURL(blob); const a = document.createElement('a'); a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(url); }
@@ -9114,7 +9495,7 @@ NOTIFY pgrst, 'reload schema';`;
       function exportEventsCSV() { if (!canViewAll()) return; const rows = [['Nama Event', 'Toko/Brand', 'Tanggal Mulai', 'Tanggal Selesai', 'Lokasi', 'Penyelenggara', 'Status', 'Tanggal Diarsipkan', 'Pemasukan', 'Pengeluaran', 'Pengeluaran Cash', 'Cash Bersih', 'Saldo', 'Jumlah Bahan', 'Keterangan']]; state.events.forEach(e => { const tx = state.transactions.filter(t => t.eventId === e.id), materials = state.inventory.filter(i => i.eventId === e.id), income = sumByType(tx, 'income'), expense = sumByType(tx, 'expense'), cash = cashSummary(tx); rows.push([e.name, e.store || '', e.eventDate, e.endDate, e.location, e.organizer, getEventStatus(e).label, e.archivedAt || '', income, expense, cash.cashExpense, cash.net, income - expense, materials.length, e.note || '']); }); downloadFile(`rekap-event-${todayISO()}.csv`, '\ufeff' + toCSV(rows), 'text/csv;charset=utf-8'); toast('File event berhasil diekspor.'); }
       const BACKUP_TABLES = ['stores', 'inventory', 'inventory_daily', 'profiles'];
       async function backupJSON() {
-        if (!isAdmin()) return;
+        if (!isAdmin()) return toast('Hanya Admin yang dapat mengunduh backup lengkap.');
         try {
           el('loadingCover').hidden = false;
           const rawTables = {};
@@ -9172,7 +9553,12 @@ NOTIFY pgrst, 'reload schema';`;
         } catch (error) { showSyncError(error); } finally { event.target.value = ''; el('loadingCover').hidden = true; }
       }
 
-      async function upsertInChunks(table, rows) { for (let i = 0; i < rows.length; i += 500) { const { error } = await db.from(table).upsert(rows.slice(i, i + 500)); if (error) throw error; } }
+      async function upsertInChunks(table, rows) {
+        const options = table === 'stores' ? { onConflict: 'name' } : undefined;
+        for (let i = 0; i < rows.length; i += 500) {
+          await executeDurableOperation({ kind: 'upsert', table, rows: rows.slice(i, i + 500), options });
+        }
+      }
 
       async function loadDemoData() { if (!isAdmin()) return; if ((state.transactions.length || state.inventory.length || state.events.length) && !confirm('Data contoh akan ditambahkan ke data yang sudah ada. Lanjutkan?')) return; const start = todayISO(); const endDate = new Date(); endDate.setDate(endDate.getDate() + 2); const demoEvent = { id: uid(), name: 'Festival Kuliner Contoh', store: 'Hi Fruit', eventDate: start, endDate: jakartaDate(endDate), location: 'Jakarta', organizer: 'Tim Event', note: 'Contoh rekapan event', createdAt: new Date().toISOString() }; const tx = [{ id: uid(), date: start, store: 'Chickumbar Blok M', eventId: null, type: 'income', paymentMethod: 'cash', category: 'Penjualan Harian', amount: 2850000, note: 'Penjualan outlet', createdAt: new Date().toISOString() }, { id: uid(), date: start, store: EVENT_STORE, eventId: demoEvent.id, type: 'income', paymentMethod: 'cash', category: 'Penjualan Event', amount: 4200000, note: 'Penjualan hari pertama event', createdAt: new Date().toISOString() }, { id: uid(), date: start, store: EVENT_STORE, eventId: demoEvent.id, type: 'expense', paymentMethod: 'cash', category: 'Sewa Booth Event', amount: 1200000, note: 'Biaya booth', createdAt: new Date().toISOString() }].map(transactionToRow); const inv = [{ id: uid(), store: 'Chickumbar Blok M', eventId: null, name: 'Ayam fillet', unit: 'kg', stock: 18, min: 10, price: 42000, note: 'Supplier utama', updatedAt: new Date().toISOString() }, { id: uid(), store: EVENT_STORE, eventId: demoEvent.id, name: 'Mangga', unit: 'kg', stock: 12, min: 5, price: 28000, note: 'Kebutuhan event', updatedAt: new Date().toISOString() }].map(inventoryToRow); const eventCatalog = [eventMaterialCatalogToRow({ id: uid(), store: 'Hi Fruit', name: 'Mangga', unit: 'kg', min: 5, note: 'Master bahan khusus event', updatedAt: new Date().toISOString() })]; try { el('loadingCover').hidden = false; await upsertInChunks('events', [eventToRow(demoEvent)]); await upsertInChunks('transactions', tx); await upsertInChunks('inventory', inv); if (eventMaterialCatalogAvailable) await upsertInChunks('event_material_catalog', eventCatalog); await loadCloudData(true); toast('Data contoh berhasil ditambahkan.'); } catch (error) { showSyncError(error); } finally { el('loadingCover').hidden = true; } }
 
@@ -9198,7 +9584,7 @@ NOTIFY pgrst, 'reload schema';`;
   <script>
     if ('serviceWorker' in navigator && location.protocol !== 'file:') {
       window.addEventListener('load', () => {
-        navigator.serviceWorker.register('./sw.js?v=rekapan-bahan-v12').then((registration) => {
+        navigator.serviceWorker.register('./sw.js?v=rekapan-bahan-v13').then((registration) => {
           registration.update().catch(() => { });
         }).catch((error) => {
           console.warn('Service worker tidak dapat didaftarkan:', error);

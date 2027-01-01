@@ -87,9 +87,6 @@ CREATE TABLE IF NOT EXISTS public.inventory_daily (
   deleted_by uuid REFERENCES auth.users(id) ON DELETE SET NULL
 );
 
-CREATE UNIQUE INDEX IF NOT EXISTS inventory_daily_inventory_date_uidx
-  ON public.inventory_daily(inventory_id, record_date)
-  WHERE inventory_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS inventory_daily_store_date_idx
   ON public.inventory_daily(store, record_date);
 
@@ -99,12 +96,57 @@ ALTER TABLE public.inventory DROP CONSTRAINT IF EXISTS inventory_scope_check CAS
 ALTER TABLE public.inventory DROP CONSTRAINT IF EXISTS inventory_event_id_fkey CASCADE;
 ALTER TABLE public.inventory DROP COLUMN IF EXISTS scope CASCADE;
 ALTER TABLE public.inventory ADD COLUMN IF NOT EXISTS event_id text;
+ALTER TABLE public.inventory ADD COLUMN IF NOT EXISTS deleted_at timestamptz;
+ALTER TABLE public.inventory ADD COLUMN IF NOT EXISTS deleted_by uuid REFERENCES auth.users(id) ON DELETE SET NULL;
 
 ALTER TABLE public.inventory_daily DROP CONSTRAINT IF EXISTS inventory_daily_store_check CASCADE;
 ALTER TABLE public.inventory_daily DROP CONSTRAINT IF EXISTS inventory_daily_scope_check CASCADE;
 ALTER TABLE public.inventory_daily DROP CONSTRAINT IF EXISTS inventory_daily_event_id_fkey CASCADE;
 ALTER TABLE public.inventory_daily DROP COLUMN IF EXISTS scope CASCADE;
 ALTER TABLE public.inventory_daily ADD COLUMN IF NOT EXISTS event_id text;
+ALTER TABLE public.inventory_daily ADD COLUMN IF NOT EXISTS deleted_at timestamptz;
+ALTER TABLE public.inventory_daily ADD COLUMN IF NOT EXISTS deleted_by uuid REFERENCES auth.users(id) ON DELETE SET NULL;
+
+-- Ganti unique index lama agar Rekapan Bahan Toko & Rekapan Bahan Gudang tidak bentrok pada tanggal yang sama
+ALTER TABLE public.inventory_daily DROP CONSTRAINT IF EXISTS inventory_daily_inventory_date_uidx CASCADE;
+DROP INDEX IF EXISTS public.inventory_daily_inventory_date_uidx;
+DROP INDEX IF EXISTS public.inventory_daily_inventory_scope_date_uidx;
+
+WITH ranked_daily AS (
+  SELECT id,
+         ROW_NUMBER() OVER (
+           PARTITION BY inventory_id, record_date, COALESCE(event_id, '')
+           ORDER BY is_closed DESC, closed_at DESC NULLS LAST, updated_at DESC NULLS LAST, id DESC
+         ) AS rn
+  FROM public.inventory_daily
+  WHERE inventory_id IS NOT NULL AND deleted_at IS NULL
+)
+UPDATE public.inventory_daily d
+SET deleted_at = now()
+FROM ranked_daily r
+WHERE d.id = r.id AND r.rn > 1;
+
+CREATE UNIQUE INDEX IF NOT EXISTS inventory_daily_inventory_scope_date_uidx
+  ON public.inventory_daily (inventory_id, record_date, COALESCE(event_id, ''))
+  WHERE inventory_id IS NOT NULL AND deleted_at IS NULL;
+
+UPDATE public.inventory_daily d
+SET inventory_id = i.id,
+    event_id = CASE WHEN d.id LIKE 'daily-gudang:%' THEN 'gudang' ELSE d.event_id END
+FROM public.inventory i
+WHERE d.inventory_id IS NULL
+  AND d.deleted_at IS NULL
+  AND d.store = i.store
+  AND lower(btrim(d.name)) = lower(btrim(i.name))
+  AND i.deleted_at IS NULL
+  AND NOT EXISTS (
+    SELECT 1 FROM public.inventory_daily existing
+    WHERE existing.inventory_id = i.id
+      AND existing.record_date = d.record_date
+      AND COALESCE(existing.event_id, '') = COALESCE(CASE WHEN d.id LIKE 'daily-gudang:%' THEN 'gudang' ELSE d.event_id END, '')
+      AND existing.deleted_at IS NULL
+      AND existing.id <> d.id
+  );
 
 DO $$
 DECLARE
