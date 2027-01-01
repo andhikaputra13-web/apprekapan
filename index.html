@@ -5881,21 +5881,40 @@
       const DEFAULT_STORES = ['Chickumbar Blok M', 'Susu Sore', 'Hi Fruit', 'Ngayamin', 'Chickumbar Barito'];
       const CUSTOM_STORES_KEY = 'rekapTokoCustomStores_v1';
       const DELETED_STORES_KEY = 'rekapTokoDeletedStores_v1';
+      const CROSS_TAB_SYNC_KEY = 'rekapTokoCrossTabSync_v1';
+      const DELETED_STORE_PREFIX = '__DELETED__:';
+      let cloudStoresLoaded = false;
       let STORES = [...DEFAULT_STORES];
+
+      const isDeletedStoreMarkerName = name => typeof name === 'string' && name.startsWith(DELETED_STORE_PREFIX);
+      const extractDeletedStoreName = name => isDeletedStoreMarkerName(name) ? name.slice(DELETED_STORE_PREFIX.length).split('##')[0].trim() : '';
+      function makeDeletedStoreSlugId(storeName) {
+        const clean = String(storeName || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+        return `deleted-store:${clean || 'unknown'}`;
+      }
+      function makeDeletedStoreMarkerRow(storeName, createdAt = new Date().toISOString()) {
+        const cleanName = String(storeName || '').trim();
+        return {
+          id: makeDeletedStoreSlugId(cleanName),
+          name: `${DELETED_STORE_PREFIX}${cleanName}`,
+          created_at: createdAt
+        };
+      }
 
       function getCustomStores() {
         try {
           const raw = localStorage.getItem(CUSTOM_STORES_KEY);
           if (raw) {
             const parsed = JSON.parse(raw);
-            if (Array.isArray(parsed)) return parsed.filter(s => typeof s === 'string' && s.trim().length > 0);
+            if (Array.isArray(parsed)) return parsed.filter(s => typeof s === 'string' && s.trim().length > 0 && !isDeletedStoreMarkerName(s));
           }
         } catch (_) {}
         return [];
       }
       function saveCustomStores(list) {
+        const clean = [...new Set((list || []).filter(s => typeof s === 'string' && s.trim().length > 0 && !isDeletedStoreMarkerName(s)))];
         try {
-          localStorage.setItem(CUSTOM_STORES_KEY, JSON.stringify(list));
+          localStorage.setItem(CUSTOM_STORES_KEY, JSON.stringify(clean));
         } catch (_) {}
       }
       function getDeletedStores() {
@@ -5904,43 +5923,47 @@
           const raw = localStorage.getItem(DELETED_STORES_KEY);
           if (raw) {
             const parsed = JSON.parse(raw);
-            if (Array.isArray(parsed)) local = parsed.filter(s => typeof s === 'string' && s.trim().length > 0);
+            if (Array.isArray(parsed)) local = parsed.filter(s => typeof s === 'string' && s.trim().length > 0 && !isDeletedStoreMarkerName(s));
           }
         } catch (_) {}
-        const stateDeleted = Array.isArray(state?.deletedStores) ? state.deletedStores : [];
+        const stateDeleted = Array.isArray(state?.deletedStores) ? state.deletedStores.filter(s => !isDeletedStoreMarkerName(s)) : [];
         return [...new Set([...local, ...stateDeleted])];
       }
       function saveDeletedStores(list) {
-        const clean = [...new Set((list || []).filter(s => typeof s === 'string' && s.trim().length > 0))];
+        const clean = [...new Set((list || []).filter(s => typeof s === 'string' && s.trim().length > 0 && !isDeletedStoreMarkerName(s)))];
         state.deletedStores = clean;
         try {
           localStorage.setItem(DELETED_STORES_KEY, JSON.stringify(clean));
         } catch (_) {}
       }
       function markStoreAsDeleted(name) {
-        if (!name) return;
+        const clean = String(name || '').trim();
+        if (!clean || isDeletedStoreMarkerName(clean)) return;
         const list = getDeletedStores();
-        if (!list.includes(name)) {
-          list.push(name);
+        if (!list.includes(clean)) {
+          list.push(clean);
           saveDeletedStores(list);
         }
       }
       function unmarkStoreAsDeleted(name) {
-        if (!name) return;
-        const list = getDeletedStores().filter(s => s !== name);
+        const clean = String(name || '').trim();
+        if (!clean) return;
+        const list = getDeletedStores().filter(s => s !== clean);
         saveDeletedStores(list);
       }
       function refreshStoresList() {
-        const localList = getCustomStores();
         const stateList = (Array.isArray(state?.stores))
-          ? state.stores.map(s => typeof s === 'string' ? s : s?.name).filter(Boolean)
+          ? state.stores.map(s => typeof s === 'string' ? s : s?.name).filter(n => n && !isDeletedStoreMarkerName(n))
           : [];
-        const inventoryStores = (Array.isArray(state?.inventory))
-          ? state.inventory.map(i => i?.store).filter(s => s && typeof s === 'string' && s !== 'EVENT')
-          : [];
+        // Ketika data stores dari Supabase sudah dimuat (cloudStoresLoaded === true),
+        // JANGAN memulihkan toko dari localStorage lama atau dari riwayat inventory lama agar semua user & device 100% sinkron.
+        const fallbackLocal = cloudStoresLoaded ? [] : getCustomStores();
+        const fallbackInventory = cloudStoresLoaded ? [] : (Array.isArray(state?.inventory)
+          ? state.inventory.map(i => i?.store).filter(s => s && typeof s === 'string' && s !== 'EVENT' && !isDeletedStoreMarkerName(s))
+          : []);
         const deleted = getDeletedStores();
-        const combined = [...new Set([...DEFAULT_STORES, ...stateList, ...localList, ...inventoryStores])]
-          .filter(name => !deleted.includes(name));
+        const combined = [...new Set([...DEFAULT_STORES, ...stateList, ...fallbackLocal, ...fallbackInventory])]
+          .filter(name => !isDeletedStoreMarkerName(name) && !deleted.includes(name));
         STORES = combined;
         return STORES;
       }
@@ -5990,12 +6013,19 @@ CREATE TABLE IF NOT EXISTS public.stores (
   name text NOT NULL UNIQUE,
   created_at timestamptz NOT NULL DEFAULT now()
 );
-INSERT INTO public.stores (id, name) VALUES
+INSERT INTO public.stores (id, name)
+SELECT v.id, v.name
+FROM (VALUES
   ('chickumbar-blok-m', 'Chickumbar Blok M'),
   ('susu-sore', 'Susu Sore'),
   ('hi-fruit', 'Hi Fruit'),
   ('ngayamin', 'Ngayamin'),
   ('chickumbar-barito', 'Chickumbar Barito')
+) AS v(id, name)
+WHERE NOT EXISTS (
+  SELECT 1 FROM public.stores d
+  WHERE d.name = v.name OR d.name = ('__DELETED__:' || v.name)
+)
 ON CONFLICT (name) DO NOTHING;
 
 -- 5. Tabel Daftar Bahan (Master Inventory Toko)
@@ -6199,6 +6229,52 @@ BEGIN
 END;
 $$;
 
+CREATE OR REPLACE FUNCTION public.delete_store_sync(target_store_name text)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  clean_name text := btrim(COALESCE(target_store_name, ''));
+  slug_id text;
+BEGIN
+  IF clean_name = '' THEN
+    RETURN;
+  END IF;
+  slug_id := 'deleted-store:' || COALESCE(NULLIF(regexp_replace(lower(clean_name), '[^a-z0-9]+', '-', 'g'), ''), md5(clean_name));
+  DELETE FROM public.stores WHERE name = clean_name;
+  INSERT INTO public.stores (id, name, created_at)
+  VALUES (slug_id, '__DELETED__:' || clean_name, now())
+  ON CONFLICT (name) DO UPDATE SET created_at = now();
+
+  UPDATE public.profiles
+  SET branch = CASE WHEN branch = clean_name THEN NULL ELSE branch END,
+      branches = array_remove(COALESCE(branches, '{}'::text[]), clean_name)
+  WHERE branch = clean_name OR clean_name = ANY(COALESCE(branches, '{}'::text[]));
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.upsert_store_sync(target_store_id text, target_store_name text)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  clean_name text := btrim(COALESCE(target_store_name, ''));
+  effective_id text := COALESCE(NULLIF(btrim(target_store_id), ''), md5(clean_name));
+BEGIN
+  IF clean_name = '' THEN
+    RETURN;
+  END IF;
+  DELETE FROM public.stores WHERE name = ('__DELETED__:' || clean_name);
+  INSERT INTO public.stores (id, name, created_at)
+  VALUES (effective_id, clean_name, now())
+  ON CONFLICT (name) DO NOTHING;
+END;
+$$;
+
 -- 8. Soft Delete & Audit Tables
 CREATE TABLE IF NOT EXISTS public.audit_logs (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -6277,17 +6353,25 @@ GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO authenticated, anon;
 GRANT ALL ON ALL ROUTINES IN SCHEMA public TO authenticated, anon;
 GRANT SELECT ON public.deleted_items TO authenticated, anon;
 
--- 11. Aktifkan Supabase Realtime
+ALTER TABLE public.profiles REPLICA IDENTITY FULL;
+ALTER TABLE public.stores REPLICA IDENTITY FULL;
+ALTER TABLE public.inventory REPLICA IDENTITY FULL;
+ALTER TABLE public.inventory_daily REPLICA IDENTITY FULL;
+
+-- 11. Aktifkan Supabase Realtime pada setiap tabel secara independen (agar tidak berhenti jika salah satu tabel sudah terdaftar)
 DO $$
+DECLARE
+  tbl text;
 BEGIN
   IF EXISTS (SELECT 1 FROM pg_publication WHERE pubname = 'supabase_realtime') THEN
-    ALTER PUBLICATION supabase_realtime ADD TABLE public.stores;
-    ALTER PUBLICATION supabase_realtime ADD TABLE public.inventory;
-    ALTER PUBLICATION supabase_realtime ADD TABLE public.inventory_daily;
-    ALTER PUBLICATION supabase_realtime ADD TABLE public.profiles;
+    FOREACH tbl IN ARRAY ARRAY['stores', 'inventory', 'inventory_daily', 'profiles', 'audit_logs'] LOOP
+      BEGIN
+        EXECUTE format('ALTER PUBLICATION supabase_realtime ADD TABLE public.%I', tbl);
+      EXCEPTION WHEN OTHERS THEN
+        NULL;
+      END;
+    END LOOP;
   END IF;
-EXCEPTION WHEN OTHERS THEN
-  NULL;
 END $$;
 
 NOTIFY pgrst, 'reload schema';`;
@@ -6334,16 +6418,21 @@ NOTIFY pgrst, 'reload schema';`;
       let currentConfig = null;
       let currentSession = null;
       let cloudChannel = null;
+      let localSyncChannel = null;
       let refreshTimer = null;
       let realtimeDebounce = null;
+      let instantSyncTimer = null;
       let realtimeReady = false;
       let realtimeReconnectNeedsSync = false;
       let realtimeProfileReloadTimer = null;
       let dataLoading = false;
+      let pendingCloudReloadRequested = false;
+      let lastFocusSyncAt = 0;
       let eventsBound = false;
       let forceSetupScreen = false;
       let activeClosingRows = [];
       let eventMaterialCatalogAvailable = true;
+      const CLIENT_INSTANCE_ID = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
       const DURABLE_DB_NAME = 'rekapan-durable-v1';
       const DURABLE_DB_VERSION = 1;
       const DURABLE_PENDING_STORE = 'pending_ops';
@@ -6480,7 +6569,13 @@ NOTIFY pgrst, 'reload schema';`;
         return [...new Set([...saved, ...legacy].filter(store => store && typeof store === 'string' && !deleted.includes(store)))];
       };
       const ownerBranches = () => isOwner() ? profileBranches(state.profile) : [];
-      const employeeBranch = () => isEmployee() ? (state.profile?.branch || '') : '';
+      const employeeBranch = () => {
+        if (!isEmployee()) return '';
+        const branch = String(state.profile?.branch || '').trim();
+        if (!branch || getDeletedStores().includes(branch)) return '';
+        if (cloudStoresLoaded && !STORES.includes(branch)) return '';
+        return branch;
+      };
       const eventEmployeeId = () => isEventEmployee() ? (state.profile?.event_id || '') : '';
       const accessibleStores = () => isAdmin() ? [...STORES] : isOwner() ? ownerBranches() : isEmployee() && employeeBranch() ? [employeeBranch()] : [];
       const assignedBranch = () => employeeBranch();
@@ -6645,11 +6740,131 @@ NOTIFY pgrst, 'reload schema';`;
         return [...byId.values()];
       }
 
+      async function executeDeleteStoreOnCloud(storeName, storeId = null) {
+        const cleanName = String(storeName || '').trim();
+        if (!cleanName) return true;
+        const markerName = `${DELETED_STORE_PREFIX}${cleanName}`;
+        const markerRow = makeDeletedStoreMarkerRow(cleanName);
+
+        // 1. Coba melalui RPC SECURITY DEFINER terlebih dahulu jika sudah tersedia di Supabase
+        const rpcRes = await db.rpc('delete_store_sync', { target_store_name: cleanName });
+        if (!rpcRes.error) {
+          const checkRpc = await db.from('stores').select('id,name').eq('name', cleanName);
+          if (!checkRpc.error && Array.isArray(checkRpc.data) && checkRpc.data.length === 0) {
+            return true;
+          }
+        }
+
+        // 2. Jalur tabel langsung (bekerja penuh bahkan sebelum SQL baru dijalankan)
+        const delByName = await db.from('stores').delete().eq('name', cleanName);
+        if (storeId) {
+          await db.from('stores').delete().eq('id', storeId);
+        }
+
+        // 3. Verifikasi ke Supabase bahwa baris aktif benar-benar terhapus sebelum menulis marker (mencegah konflik UNIQUE bila DELETE diblokir RLS)
+        const verifyActive = await db.from('stores').select('id,name').eq('name', cleanName);
+        if (verifyActive.error) {
+          if (delByName.error) throw delByName.error;
+          throw verifyActive.error;
+        }
+        if (Array.isArray(verifyActive.data) && verifyActive.data.length > 0) {
+          // DELETE ditolak diam-diam oleh policy RLS lama; ubah baris aktif menjadi marker __DELETED__ via UPDATE
+          for (let idx = 0; idx < verifyActive.data.length; idx++) {
+            const leftover = verifyActive.data[idx];
+            const targetMarker = idx === 0 ? markerName : `${markerName}##${leftover.id}`;
+            const upd = await db.from('stores').update({ name: targetMarker }).eq('id', leftover.id);
+            if (upd.error && /23505|stores_name_key|duplicate key/i.test(`${upd.error.code || ''} ${upd.error.message || ''}`)) {
+              await db.from('stores').update({ name: `${markerName}##${leftover.id}` }).eq('id', leftover.id);
+            }
+          }
+          const verifyAgain = await db.from('stores').select('id,name').eq('name', cleanName);
+          if (!verifyAgain.error && Array.isArray(verifyAgain.data) && verifyAgain.data.length > 0) {
+            throw new Error('Penghapusan toko ditolak oleh aturan RLS tabel stores di Supabase. Buka menu Cloud & Pengaturan / Salin SQL terbaru lalu jalankan di Supabase SQL Editor.');
+          }
+        } else {
+          const tombRes = await db.from('stores').upsert([markerRow], { onConflict: 'name' });
+          if (tombRes.error && DEFAULT_STORES.includes(cleanName)) {
+            throw tombRes.error;
+          }
+        }
+
+        // 4. Bersihkan penugasan cabang toko yang dihapus pada profil user di Supabase agar semua akun sinkron
+        try {
+          const profRes = await db.from('profiles').select('user_id,branch,branches');
+          if (!profRes.error && Array.isArray(profRes.data)) {
+            for (const p of profRes.data) {
+              const hasBranch = p.branch === cleanName;
+              const hasBranches = Array.isArray(p.branches) && p.branches.includes(cleanName);
+              if (hasBranch || hasBranches) {
+                await db.from('profiles').update({
+                  branch: hasBranch ? null : p.branch,
+                  branches: Array.isArray(p.branches) ? p.branches.filter(b => b !== cleanName) : []
+                }).eq('user_id', p.user_id);
+              }
+            }
+          }
+        } catch (_) {}
+
+        return true;
+      }
+
+      async function executeAddStoreOnCloud(row) {
+        const cleanName = String(row?.name || '').trim();
+        if (!cleanName) return true;
+        const markerName = `${DELETED_STORE_PREFIX}${cleanName}`;
+        const effectiveRow = { id: row.id || uid(), name: cleanName, created_at: row.created_at || new Date().toISOString() };
+
+        // 1. Coba RPC SECURITY DEFINER bila tersedia
+        const rpcRes = await db.rpc('upsert_store_sync', { target_store_id: effectiveRow.id, target_store_name: cleanName });
+        if (!rpcRes.error) {
+          const checkRpc = await db.from('stores').select('id,name').eq('name', cleanName);
+          if (!checkRpc.error && Array.isArray(checkRpc.data) && checkRpc.data.length > 0) {
+            return true;
+          }
+        }
+
+        // 2. Hapus seluruh marker __DELETED__ bila toko ini pernah dihapus sebelumnya
+        const allStoresRes = await db.from('stores').select('id,name');
+        const matchingTombs = (!allStoresRes.error && Array.isArray(allStoresRes.data))
+          ? allStoresRes.data.filter(r => isDeletedStoreMarkerName(r?.name) && extractDeletedStoreName(r.name) === cleanName)
+          : [];
+        for (const tomb of matchingTombs) {
+          await db.from('stores').delete().eq('id', tomb.id);
+        }
+        await db.from('stores').delete().eq('name', markerName);
+        await db.from('stores').delete().eq('id', makeDeletedStoreSlugId(cleanName));
+
+        const checkTomb = await db.from('stores').select('id,name');
+        const remainingTombs = (!checkTomb.error && Array.isArray(checkTomb.data))
+          ? checkTomb.data.filter(r => isDeletedStoreMarkerName(r?.name) && extractDeletedStoreName(r.name) === cleanName)
+          : [];
+        if (remainingTombs.length > 0) {
+          // Jika DELETE marker diblokir RLS lama tetapi UPDATE diizinkan, ubah marker kembali menjadi toko aktif
+          const reviveRes = await db.from('stores').update({ name: cleanName }).eq('id', remainingTombs[0].id);
+          if (!reviveRes.error) return true;
+        }
+
+        // 3. Upsert toko aktif & verifikasi tersimpan di Supabase
+        const upRes = await db.from('stores').upsert([effectiveRow], { onConflict: 'name' });
+        if (upRes.error) throw upRes.error;
+        const verifyActive = await db.from('stores').select('id,name').eq('name', cleanName);
+        if (!verifyActive.error && Array.isArray(verifyActive.data) && verifyActive.data.length === 0) {
+          throw new Error('Penambahan toko ditolak oleh aturan RLS tabel stores di Supabase. Buka menu Cloud & Pengaturan / Salin SQL terbaru lalu jalankan di Supabase SQL Editor.');
+        }
+        return true;
+      }
+
       async function executeDurableOperation(op) {
         if (!db) throw new Error('Koneksi database belum tersedia.');
         if (op.kind === 'batch') {
           for (const step of op.steps || []) await executeDurableOperation(step);
           return true;
+        }
+        if (op.kind === 'delete_store') {
+          return executeDeleteStoreOnCloud(op.storeName, op.storeId || null);
+        }
+        if (op.kind === 'add_store') {
+          return executeAddStoreOnCloud(op.row || { id: uid(), name: op.storeName, created_at: new Date().toISOString() });
         }
         if (op.kind === 'upsert') {
           let rowsToSend = op.rows || [];
@@ -6768,23 +6983,73 @@ NOTIFY pgrst, 'reload schema';`;
         }
         throw new Error(`Jenis operasi durable tidak dikenal: ${op.kind}`);
       }
+      function applyStoreAdditionLocally(row) {
+        if (!row?.name || isDeletedStoreMarkerName(row.name)) return;
+        const item = rowToStore(row);
+        unmarkStoreAsDeleted(item.name);
+        upsertLocalState('stores', item, 'name');
+        const custom = getCustomStores();
+        if (!custom.includes(item.name)) {
+          custom.push(item.name);
+          saveCustomStores(custom);
+        }
+        refreshStoresList();
+        applyRoleUI();
+      }
+
+      function applyStoreDeletionLocally(targetName, idFilter = null) {
+        const cleanName = String(targetName || '').trim();
+        if (cleanName) {
+          markStoreAsDeleted(cleanName);
+          removeLocalState('stores', cleanName, 'name');
+          saveCustomStores(getCustomStores().filter(s => s !== cleanName));
+          if (Array.isArray(state.profiles)) {
+            state.profiles.forEach(p => {
+              if (!p) return;
+              if (p.branch === cleanName) p.branch = null;
+              if (Array.isArray(p.branches) && p.branches.includes(cleanName)) {
+                p.branches = p.branches.filter(b => b !== cleanName);
+              }
+            });
+          }
+          if (state.profile) {
+            if (state.profile.branch === cleanName) state.profile.branch = null;
+            if (Array.isArray(state.profile.branches) && state.profile.branches.includes(cleanName)) {
+              state.profile.branches = state.profile.branches.filter(b => b !== cleanName);
+            }
+          }
+          if (selectedGlobalStore === cleanName) {
+            saveSelectedGlobalStore('all');
+            if (el('globalStore')) el('globalStore').value = 'all';
+          }
+        }
+        if (idFilter) {
+          removeLocalState('stores', idFilter, 'id');
+        }
+        refreshStoresList();
+        applyRoleUI();
+      }
+
       function applyDurableOperationLocally(op) {
         if (!op) return;
         if (op.kind === 'batch') { (op.steps || []).forEach(applyDurableOperationLocally); return; }
+        if (op.kind === 'add_store') {
+          applyStoreAdditionLocally(op.row || { id: uid(), name: op.storeName, created_at: new Date().toISOString() });
+          return;
+        }
+        if (op.kind === 'delete_store') {
+          applyStoreDeletionLocally(op.storeName, op.storeId || null);
+          return;
+        }
         if (op.kind === 'upsert') {
           if (op.table === 'stores') {
             (op.rows || []).forEach(row => {
-              const item = rowToStore(row);
-              unmarkStoreAsDeleted(item.name);
-              upsertLocalState('stores', item);
-              const custom = getCustomStores();
-              if (!custom.includes(item.name)) {
-                custom.push(item.name);
-                saveCustomStores(custom);
+              if (isDeletedStoreMarkerName(row?.name)) {
+                applyStoreDeletionLocally(extractDeletedStoreName(row.name), row.id);
+              } else {
+                applyStoreAdditionLocally(row);
               }
             });
-            refreshStoresList();
-            applyRoleUI();
             return;
           }
           const config = realtimeConfigFor(op.table); if (!config) return;
@@ -6806,17 +7071,13 @@ NOTIFY pgrst, 'reload schema';`;
           const idFilter = (op.filters || []).find(f => f.column === 'id')?.value;
           const existing = (state.stores || []).find(s => (idFilter && s.id === idFilter) || (nameFilter && (typeof s === 'string' ? s : s.name) === nameFilter));
           const targetName = nameFilter || (typeof existing === 'string' ? existing : existing?.name);
-          if (targetName) {
-            markStoreAsDeleted(targetName);
-            removeLocalState('stores', targetName, 'name');
-            const custom = getCustomStores().filter(s => s !== targetName);
-            saveCustomStores(custom);
+          if (isDeletedStoreMarkerName(targetName)) {
+            unmarkStoreAsDeleted(extractDeletedStoreName(targetName));
+            refreshStoresList();
+            applyRoleUI();
+          } else {
+            applyStoreDeletionLocally(targetName, idFilter || existing?.id || null);
           }
-          if (idFilter || existing?.id) {
-            removeLocalState('stores', idFilter || existing?.id, 'id');
-          }
-          refreshStoresList();
-          applyRoleUI();
           return;
         }
         if (op.kind === 'update' && (op.table === 'inventory' || op.table === 'inventory_daily')) {
@@ -6894,6 +7155,35 @@ NOTIFY pgrst, 'reload schema';`;
         await updatePendingSyncUI();
         return stored;
       }
+      function broadcastCloudMutation(detail = {}) {
+        const message = {
+          ...detail,
+          clientInstanceId: CLIENT_INSTANCE_ID,
+          actorId: currentSession?.user?.id || null,
+          ts: Date.now()
+        };
+        try {
+          if (cloudChannel && typeof cloudChannel.send === 'function') {
+            cloudChannel.send({ type: 'broadcast', event: 'rekapan_sync', payload: message }).catch?.(() => {});
+          }
+        } catch (_) {}
+        try {
+          if (localSyncChannel) localSyncChannel.postMessage(message);
+        } catch (_) {}
+        try {
+          localStorage.setItem(CROSS_TAB_SYNC_KEY, JSON.stringify(message));
+        } catch (_) {}
+      }
+
+      function triggerInstantCloudSync({ delay = 100 } = {}) {
+        if (!currentSession || !navigator.onLine) return;
+        clearTimeout(instantSyncTimer);
+        instantSyncTimer = setTimeout(() => {
+          if (!currentSession || !navigator.onLine) return;
+          loadCloudData(true).catch(() => {});
+        }, delay);
+      }
+
       async function durableWrite(op) {
         const prepared = { ...op, id: op.id || uid(), scope: durableScopeKey(), createdAt: op.createdAt || new Date().toISOString() };
         if (!navigator.onLine) { await enqueueDurableOperation(prepared); return { queued: true }; }
@@ -6903,6 +7193,7 @@ NOTIFY pgrst, 'reload schema';`;
           state.updatedAt = new Date().toISOString();
           renderWithoutViewportJump(() => renderAll());
           scheduleLocalSnapshotSave(0);
+          broadcastCloudMutation({ kind: prepared.kind, table: prepared.table || prepared.steps?.[0]?.table || 'all', label: prepared.label || '' });
           return { queued: false };
         } catch (error) {
           if (retryableWriteError(error)) { await enqueueDurableOperation(prepared); return { queued: true, error }; }
@@ -6922,6 +7213,7 @@ NOTIFY pgrst, 'reload schema';`;
             }
           }
           const pending = await updatePendingSyncUI();
+          if (synced > 0) broadcastCloudMutation({ kind: 'flush_pending', synced });
           if (notify && synced) toast(`${synced} data tertunda berhasil dikirim ke Supabase.`);
           if (notify && blocked) toast(`${blocked} data tertunda perlu diperiksa karena ditolak database.`);
           return { synced, pending, blocked };
@@ -7017,6 +7309,7 @@ NOTIFY pgrst, 'reload schema';`;
           currentSession = null;
           appInitializedForUserId = null;
           cloudInitialSyncCompleted = false;
+          cloudStoresLoaded = false;
           state.stores = []; state.transactions = []; state.inventory = []; state.inventoryDaily = []; state.events = []; state.employees = [];
           state.payrollDaily = []; state.payrollAdvances = []; state.payrollMonthlyPayments = [];
           state.profiles = []; state.deletedItems = []; state.auditLogs = []; state.profile = null;
@@ -7066,9 +7359,9 @@ NOTIFY pgrst, 'reload schema';`;
           if (el('settingsUserEmail')) el('settingsUserEmail').textContent = session.user?.email || '-';
           updateProjectLabels();
           await updatePendingSyncUI();
+          if (navigator.onLine) await flushPendingOperations().catch(() => { });
           await loadCloudData(true);
           startCloudRefresh();
-          if (navigator.onLine) flushPendingOperations().catch(() => { });
         } catch (error) { showSetup(friendlyError(error)); }
       }
 
@@ -8177,20 +8470,94 @@ NOTIFY pgrst, 'reload schema';`;
         }
       }
 
+      async function collectPendingStoreAdjustments() {
+        const added = new Set();
+        const deleted = new Set();
+        try {
+          const ops = await queuedOperationsForCurrentUser();
+          const inspectOp = op => {
+            if (!op) return;
+            if (op.kind === 'batch') { (op.steps || []).forEach(inspectOp); return; }
+            if (op.kind === 'add_store' && op.row?.name) {
+              const n = String(op.row.name).trim();
+              if (n && !isDeletedStoreMarkerName(n)) { added.add(n); deleted.delete(n); }
+            } else if (op.kind === 'delete_store' && op.storeName) {
+              const n = String(op.storeName).trim();
+              if (n) { deleted.add(n); added.delete(n); }
+            } else if (op.kind === 'upsert' && op.table === 'stores') {
+              (op.rows || []).forEach(r => {
+                if (isDeletedStoreMarkerName(r?.name)) {
+                  const n = extractDeletedStoreName(r.name);
+                  if (n) { deleted.add(n); added.delete(n); }
+                } else if (r?.name) {
+                  const n = String(r.name).trim();
+                  if (n) { added.add(n); deleted.delete(n); }
+                }
+              });
+            } else if (op.kind === 'delete' && op.table === 'stores') {
+              const n = (op.filters || []).find(f => f.column === 'name')?.value;
+              if (n && !isDeletedStoreMarkerName(n)) { deleted.add(String(n).trim()); added.delete(String(n).trim()); }
+            }
+          };
+          ops.forEach(inspectOp);
+        } catch (_) {}
+        return { added: [...added], deleted: [...deleted] };
+      }
+
       async function loadCloudData(silent = false, preservedUiState = null) {
-        if (!db || dataLoading) return false;
+        if (!db) return false;
+        if (dataLoading) {
+          pendingCloudReloadRequested = true;
+          return false;
+        }
         if (!navigator.onLine) { setCloudStatus('error', 'Offline'); await restoreLocalSnapshot({ render: !hasLocalOperationalData() }); return false; }
         const syncUiState = preservedUiState || captureSyncUiState();
         dataLoading = true; setCloudStatus('syncing', 'Menyinkronkan');
         try {
-          if (currentSession?.user) {
-            const { data: profileData, error: profileError } = await db.from('profiles').select(CLOUD_SELECT.profiles).eq('user_id', currentSession.user.id).maybeSingle();
-            if (profileError) {
-              console.warn('Profile sync notice:', profileError);
-            } else if (profileData) {
-              state.profile = profileData;
-            }
+          // Tahap 1: Muat profil user & daftar resmi stores dari Supabase terlebih dahulu agar semua role melihat daftar toko yang 100% identik
+          const currentProfilePromise = currentSession?.user
+            ? db.from('profiles').select(CLOUD_SELECT.profiles).eq('user_id', currentSession.user.id).maybeSingle()
+            : Promise.resolve({ data: null, error: null });
+          const storesPromise = fetchAllCloudRows(() => db.from('stores').select(CLOUD_SELECT.stores).order('name', { ascending: true }));
+
+          const [currentProfileResult, storesResult] = await Promise.all([currentProfilePromise, storesPromise]);
+          if (currentProfileResult.error) {
+            console.warn('Profile sync notice:', currentProfileResult.error);
+          } else if (currentProfileResult.data) {
+            state.profile = currentProfileResult.data;
           }
+
+          if (storesResult.error) {
+            console.warn('Stores sync notice:', storesResult.error);
+          } else if (Array.isArray(storesResult.data)) {
+            const pendingAdj = await collectPendingStoreAdjustments();
+            const cloudDeletedNames = storesResult.data
+              .filter(r => isDeletedStoreMarkerName(r?.name))
+              .map(r => extractDeletedStoreName(r.name))
+              .filter(Boolean);
+            const effectiveDeleted = [...new Set([...cloudDeletedNames, ...pendingAdj.deleted])]
+              .filter(n => !pendingAdj.added.includes(n));
+            saveDeletedStores(effectiveDeleted);
+
+            const activeByName = new Map();
+            storesResult.data.forEach(r => {
+              if (!r?.name || isDeletedStoreMarkerName(r.name)) return;
+              if (effectiveDeleted.includes(r.name)) return;
+              activeByName.set(r.name, rowToStore(r));
+            });
+            pendingAdj.added.forEach(name => {
+              if (name && !effectiveDeleted.includes(name) && !activeByName.has(name)) {
+                activeByName.set(name, { id: uid(), name, createdAt: new Date().toISOString() });
+              }
+            });
+
+            state.stores = [...activeByName.values()];
+            cloudStoresLoaded = true;
+            saveCustomStores(state.stores.map(s => s.name));
+          }
+          refreshStoresList();
+
+          // Tahap 2: Hitung cakupan toko yang berhak diakses berdasarkan STORES & profil terbaru
           const stores = accessibleStores();
 
           const inventoryPromise = isAdmin() || isOwner()
@@ -8208,10 +8575,6 @@ NOTIFY pgrst, 'reload schema';`;
             ? fetchAllCloudRows(dailyQueryFactory)
             : Promise.resolve({ data: [], error: null });
 
-          const storesPromise = db
-            ? fetchAllCloudRows(() => db.from('stores').select(CLOUD_SELECT.stores).order('name', { ascending: true }))
-            : Promise.resolve({ data: [], error: null });
-
           const profilesPromise = isAdmin()
             ? fetchAllCloudRows(() => db.from('profiles').select('user_id,email,role,branch,branches,created_at').order('created_at', { ascending: true }).order('user_id', { ascending: true }))
             : Promise.resolve({ data: state.profile ? [state.profile] : [], error: null });
@@ -8222,7 +8585,7 @@ NOTIFY pgrst, 'reload schema';`;
             ? db.from('audit_logs').select('*').limit(200)
             : Promise.resolve({ data: [], error: null });
 
-          const [inventoryResult, dailyResult, profilesResult, deletedItemsResult, auditLogsResult, storesResult] = await Promise.all([inventoryPromise, dailyPromise, profilesPromise, deletedItemsPromise, auditLogsPromise, storesPromise]);
+          const [inventoryResult, dailyResult, profilesResult, deletedItemsResult, auditLogsResult] = await Promise.all([inventoryPromise, dailyPromise, profilesPromise, deletedItemsPromise, auditLogsPromise]);
           
           let effectiveDailyResult = dailyResult;
           if (dailyResult.error && /event_id/i.test(`${dailyResult.error.message || ''} ${dailyResult.error.details || ''}`)) {
@@ -8249,9 +8612,6 @@ NOTIFY pgrst, 'reload schema';`;
           if (profilesResult.error) {
             console.warn('Profiles sync notice:', profilesResult.error);
           }
-          if (storesResult.error) {
-            console.warn('Stores sync notice:', storesResult.error);
-          }
 
           if (Array.isArray(inventoryResult.data)) state.inventory = inventoryResult.data.map(rowToInventory);
           if (Array.isArray(effectiveDailyResult.data)) state.inventoryDaily = dedupeInventoryDailyRecords(effectiveDailyResult.data.map(rowToDailyRecord));
@@ -8261,39 +8621,6 @@ NOTIFY pgrst, 'reload schema';`;
             state.auditLogs = [...auditLogsResult.data].sort((a, b) =>
               String(b.occurred_at || b.created_at || '').localeCompare(String(a.occurred_at || a.created_at || ''))
             ).slice(0, 200);
-          }
-          if (Array.isArray(storesResult.data)) {
-            const deleted = getDeletedStores();
-            state.stores = storesResult.data.map(rowToStore).filter(s => !deleted.includes(s.name));
-
-            // Rekonsiliasi otomatis: pulihkan toko kustom lokal yang belum ada di Supabase HANYA jika bukan toko yang dihapus
-            const cloudNames = new Set(state.stores.map(s => s.name));
-            const localCustom = getCustomStores();
-            const missingInCloud = localCustom.filter(name => !cloudNames.has(name) && !DEFAULT_STORES.includes(name) && !deleted.includes(name));
-            if (missingInCloud.length > 0 && db && navigator.onLine) {
-              const newRows = missingInCloud.map(name => storeToRow({ id: uid(), name, createdAt: new Date().toISOString() }));
-              db.from('stores').upsert(newRows, { onConflict: 'name' }).then(({ error }) => {
-                if (!error) {
-                  newRows.forEach(r => upsertLocalState('stores', rowToStore(r), 'name'));
-                  refreshStoresList();
-                }
-              }).catch(() => {});
-            }
-
-            // Jika ada toko di Supabase yang sudah pernah dihapus lokal, hapus juga dari Supabase agar sinkron
-            const staleInCloud = storesResult.data.filter(s => deleted.includes(s.name));
-            if (staleInCloud.length > 0 && db && navigator.onLine) {
-              for (const stale of staleInCloud) {
-                db.from('stores').delete().eq('name', stale.name).then(() => {}).catch(() => {});
-              }
-            }
-
-            // Gabungkan toko aktif dari Supabase ke localStorage agar sinkron antar browser
-            const updatedLocal = [...new Set([
-              ...localCustom.filter(name => !deleted.includes(name)),
-              ...state.stores.map(s => s.name).filter(n => !deleted.includes(n))
-            ])];
-            saveCustomStores(updatedLocal);
           }
           refreshStoresList();
           cloudInitialSyncCompleted = true;
@@ -8321,6 +8648,10 @@ NOTIFY pgrst, 'reload schema';`;
           return false;
         } finally {
           dataLoading = false;
+          if (pendingCloudReloadRequested && currentSession && navigator.onLine) {
+            pendingCloudReloadRequested = false;
+            setTimeout(() => loadCloudData(true).catch(() => {}), 80);
+          }
         }
       }
 
@@ -8447,28 +8778,27 @@ NOTIFY pgrst, 'reload schema';`;
           }
           if (table === 'stores') {
             const config = realtimeConfigFor(table);
+            if (isDeletedStoreMarkerName(row?.name)) {
+              const deletedName = extractDeletedStoreName(row.name);
+              if (eventType === 'DELETE') {
+                unmarkStoreAsDeleted(deletedName);
+                refreshStoresList();
+                applyRoleUI();
+              } else {
+                applyStoreDeletionLocally(deletedName);
+              }
+              scheduleRealtimeRender();
+              return;
+            }
             if (eventType === 'DELETE') {
               const existing = (state.stores || []).find(s => (row.id && s.id === row.id) || (row.name && (typeof s === 'string' ? s : s.name) === row.name));
-              const targetName = row.name || (typeof existing === 'string' ? existing : existing?.name);
-              if (row.id) removeLocalState('stores', row.id, 'id');
-              if (targetName) {
-                removeLocalState('stores', targetName, 'name');
-                markStoreAsDeleted(targetName);
-                const custom = getCustomStores().filter(s => s !== targetName);
-                saveCustomStores(custom);
-              }
+              const defaultBySlug = !existing && row.id ? DEFAULT_STORES.find(ds => ds.toLowerCase().replace(/[^a-z0-9]+/g, '-') === String(row.id).toLowerCase()) : null;
+              const targetName = row.name || (typeof existing === 'string' ? existing : existing?.name) || defaultBySlug || '';
+              applyStoreDeletionLocally(targetName, row.id || null);
             } else if (row?.name) {
-              unmarkStoreAsDeleted(row.name);
               const item = config ? config.map(row) : rowToStore(row);
-              upsertLocalState('stores', item);
-              const custom = getCustomStores();
-              if (!custom.includes(item.name)) {
-                custom.push(item.name);
-                saveCustomStores(custom);
-              }
+              applyStoreAdditionLocally(item);
             }
-            refreshStoresList();
-            applyRoleUI();
             scheduleRealtimeRender();
             return;
           }
@@ -8493,59 +8823,87 @@ NOTIFY pgrst, 'reload schema';`;
         } catch (error) { console.warn(`Realtime ${table} gagal diproses`, error); }
       }
       async function settleAfterWrite(preservedUiState = null) {
-        if (realtimeReady) {
-          await new Promise(resolve => setTimeout(resolve, 280));
-          return true;
-        }
         return loadCloudData(true, preservedUiState);
+      }
+      function handleIncomingSyncSignal(rawPayload) {
+        const msg = rawPayload?.payload || rawPayload || {};
+        if (msg.clientInstanceId && msg.clientInstanceId === CLIENT_INSTANCE_ID) return;
+        triggerInstantCloudSync({ delay: 80 });
       }
       function startCloudRefresh() {
         stopCloudRefresh();
         realtimeReady = false;
         realtimeReconnectNeedsSync = false;
         try {
-          cloudChannel = db.channel('rekap-bahan-cloud-v1')
+          if (typeof BroadcastChannel !== 'undefined') {
+            localSyncChannel = new BroadcastChannel('rekapan-sync-bus-v1');
+            localSyncChannel.onmessage = event => handleIncomingSyncSignal(event?.data);
+          }
+        } catch (_) { localSyncChannel = null; }
+        try {
+          cloudChannel = db.channel('rekap-bahan-cloud-v1', { config: { broadcast: { self: false } } })
+            .on('broadcast', { event: 'rekapan_sync' }, payload => handleIncomingSyncSignal(payload))
             .on('postgres_changes', { event: '*', schema: 'public', table: 'stores' }, payload => handleRealtimeChange('stores', payload))
             .on('postgres_changes', { event: '*', schema: 'public', table: 'inventory' }, payload => handleRealtimeChange('inventory', payload))
             .on('postgres_changes', { event: '*', schema: 'public', table: 'inventory_daily' }, payload => handleRealtimeChange('inventory_daily', payload))
             .on('postgres_changes', { event: '*', schema: 'public', table: 'profiles' }, payload => handleRealtimeChange('profiles', payload))
-            .subscribe((status, err) => {
+            .on('postgres_changes', { event: '*', schema: 'public', table: 'audit_logs' }, payload => handleRealtimeChange('audit_logs', payload))
+            .subscribe((status) => {
               if (status === 'SUBSCRIBED') {
                 realtimeReady = true;
                 if (realtimeReconnectNeedsSync) {
                   realtimeReconnectNeedsSync = false;
                   loadCloudData(true);
                 }
-              } else if (status === 'CHANNEL_ERROR') {
+              } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
                 realtimeReady = false;
                 realtimeReconnectNeedsSync = true;
               }
             });
         } catch (_) {}
 
-        // Fallback polling berkala (40 detik) yang menghormati interaksi user aktif
+        // Polling sinkronisasi cerdas setiap 10 detik sebagai pengaman bila WebSocket terputus atau jaringan berganti
         refreshTimer = setInterval(() => {
-          if (!currentSession || dataLoading || !navigator.onLine) return;
-          if (document.hidden || isUserBusyWithControl()) return;
+          if (!currentSession || !navigator.onLine || document.hidden) return;
+          if (isUserBusyWithControl()) {
+            triggerInstantCloudSync({ delay: 1500 });
+            return;
+          }
           loadCloudData(true).catch(() => {});
-        }, 40000);
+        }, 10000);
       }
 
       function stopCloudRefresh() {
         clearInterval(refreshTimer);
         clearTimeout(realtimeDebounce);
+        clearTimeout(instantSyncTimer);
         clearTimeout(realtimeProfileReloadTimer);
         refreshTimer = null;
         realtimeReady = false;
         realtimeReconnectNeedsSync = false;
+        if (localSyncChannel) {
+          try { localSyncChannel.close(); } catch (_) {}
+          localSyncChannel = null;
+        }
         if (cloudChannel && db) db.removeChannel(cloudChannel);
         cloudChannel = null;
       }
 
+      window.addEventListener('storage', event => {
+        if (event?.key === CROSS_TAB_SYNC_KEY && event.newValue && currentSession) {
+          try { handleIncomingSyncSignal(JSON.parse(event.newValue)); } catch (_) {}
+        }
+      });
       window.addEventListener('online', () => {
         if (currentSession) {
+          flushPendingOperations().then(() => loadCloudData(true)).catch(() => {});
+        }
+      });
+      window.addEventListener('focus', () => {
+        const now = Date.now();
+        if (currentSession && navigator.onLine && !dataLoading && openedModals().length === 0 && (now - lastFocusSyncAt > 3000)) {
+          lastFocusSyncAt = now;
           loadCloudData(true).catch(() => {});
-          flushPendingOperations().catch(() => {});
         }
       });
       document.addEventListener('visibilitychange', () => {
@@ -8554,7 +8912,8 @@ NOTIFY pgrst, 'reload schema';`;
           return;
         }
         const hiddenDuration = lastHiddenTimestamp ? (Date.now() - lastHiddenTimestamp) : 0;
-        if (currentSession && navigator.onLine && !dataLoading && hiddenDuration >= 20000 && openedModals().length === 0) {
+        if (currentSession && navigator.onLine && !dataLoading && hiddenDuration >= 1500 && openedModals().length === 0) {
+          lastFocusSyncAt = Date.now();
           loadCloudData(true).catch(() => {});
         }
       });
@@ -8979,13 +9338,10 @@ NOTIFY pgrst, 'reload schema';`;
           toast('Nama toko tidak boleh kosong.');
           return false;
         }
-        if (name.toLowerCase() === 'all' || name.toLowerCase() === 'semua toko' || name.toUpperCase() === 'EVENT') {
+        if (name.toLowerCase() === 'all' || name.toLowerCase() === 'semua toko' || name.toUpperCase() === 'EVENT' || isDeletedStoreMarkerName(name)) {
           toast('Nama toko tersebut tidak dapat digunakan.');
           return false;
         }
-
-        // Jika sebelumnya pernah dihapus, batalkan tanda terhapus
-        unmarkStoreAsDeleted(name);
 
         refreshStoresList();
         if (STORES.some(s => s.toLowerCase() === name.toLowerCase())) {
@@ -8993,48 +9349,30 @@ NOTIFY pgrst, 'reload schema';`;
           return false;
         }
 
-        // 1. Simpan ke custom stores lokal
-        const custom = getCustomStores();
-        if (!custom.includes(name)) {
-          custom.push(name);
-          saveCustomStores(custom);
-        }
-
-        // 2. Tambah ke state.stores
-        const newStoreObj = { id: uid(), name: name, createdAt: new Date().toISOString() };
-        if (!state.stores) state.stores = [];
-        state.stores.push(newStoreObj);
-
-        // 3. Refresh array STORES
-        refreshStoresList();
-
-        // 4. Perbarui selektor UI segera
-        saveSelectedGlobalStore(name);
-        applyRoleUI();
-        if (el('globalStore')) el('globalStore').value = name;
-        renderStoresTable();
-        renderAll();
-        scheduleLocalSnapshotSave();
-
-        // 5. Simpan secara cloud via durableWrite
+        const newRow = storeToRow({ id: uid(), name, createdAt: new Date().toISOString() });
         try {
           const result = await durableWrite({
-            kind: 'upsert',
-            table: 'stores',
-            rows: [storeToRow(newStoreObj)],
-            options: { onConflict: 'name' },
-            label: 'Toko Baru'
+            kind: 'add_store',
+            storeName: name,
+            row: newRow,
+            label: `Tambah Toko ${name}`
           });
+          saveSelectedGlobalStore(name);
+          applyRoleUI();
+          if (el('globalStore')) el('globalStore').value = name;
+          renderStoresTable();
+          renderAll();
+          scheduleLocalSnapshotSave(0);
           if (!result.queued) await settleAfterWrite();
-          toast(result.queued ? `Toko "${name}" tersimpan di perangkat dan akan disinkronkan ke Supabase.` : `Toko "${name}" berhasil ditambahkan & tersinkronkan.`);
+          toast(result.queued ? `Toko "${name}" tersimpan di perangkat dan akan disinkronkan ke Supabase.` : `Toko "${name}" berhasil ditambahkan & langsung tersinkronkan ke seluruh akun.`);
+          return true;
         } catch (err) {
           showSyncError(err);
+          return false;
         }
-
-        return true;
       }
 
-      async function deleteStore(storeName) {
+      async function deleteStore(storeName, triggerButton = null) {
         if (!isAdmin() && !isOwner()) {
           toast('Akses ditolak: Hanya Admin atau Owner yang dapat menghapus toko.');
           return;
@@ -9043,95 +9381,63 @@ NOTIFY pgrst, 'reload schema';`;
         if (!storeName) return;
 
         const invCount = (state.inventory || []).filter(i => !i.eventId && i.store === storeName).length;
-        const profileCount = (state.profiles || []).filter(p => p.branch === storeName || (Array.isArray(p.branches) && p.branches.includes(storeName))).length;
+        const profileCount = (state.profiles || []).filter(p => p && (p.branch === storeName || (Array.isArray(p.branches) && p.branches.includes(storeName)))).length;
         const dailyCount = (state.inventoryDaily || []).filter(d => d.store === storeName).length;
         const txCount = (state.transactions || []).filter(t => !t.eventId && t.store === storeName).length;
         const hasData = (invCount + profileCount + dailyCount + txCount) > 0;
 
         let confirmMsg = `Hapus toko "${storeName}" dari daftar toko aktif?`;
         if (hasData) {
-          confirmMsg = `Toko "${storeName}" memiliki riwayat operasional (${invCount} bahan, ${dailyCount} rekapan harian, ${profileCount} hak akses akun). Toko ini akan dihapus dari pilihan dropdown dan daftar toko aktif. Lanjutkan?`;
+          confirmMsg = `Toko "${storeName}" memiliki riwayat operasional (${invCount} bahan, ${dailyCount} rekapan harian, ${profileCount} hak akses akun). Toko ini akan dihapus permanen dari pilihan dropdown seluruh akun. Lanjutkan?`;
         }
         if (!confirm(confirmMsg)) return;
 
-        // 1. Tandai sebagai deleted di lokal & snapshot
-        markStoreAsDeleted(storeName);
-
-        // 2. Hapus dari custom stores lokal
-        const custom = getCustomStores().filter(s => s !== storeName);
-        saveCustomStores(custom);
-
-        // 3. Cari id toko jika ada di state.stores
         const storeObj = (state.stores || []).find(s => (typeof s === 'string' ? s : s.name) === storeName);
-        const storeId = storeObj?.id;
+        const storeId = storeObj?.id || null;
 
-        // 4. Hapus dari state.stores
-        if (state.stores) {
-          state.stores = state.stores.filter(s => (typeof s === 'string' ? s : s.name) !== storeName && (!storeId || s.id !== storeId));
-        }
-
-        // 5. Bersihkan penugasan cabang pada profil akun jika ada
-        if (Array.isArray(state.profiles)) {
-          state.profiles.forEach(p => {
-            let changed = false;
-            if (p.branch === storeName) { p.branch = ''; changed = true; }
-            if (Array.isArray(p.branches) && p.branches.includes(storeName)) {
-              p.branches = p.branches.filter(b => b !== storeName);
-              changed = true;
-            }
-            if (changed && isAdmin() && db && navigator.onLine) {
-              db.from('profiles').update({ branch: p.branch, branches: p.branches }).eq('user_id', p.user_id).then(() => {}).catch(() => {});
-            }
-          });
-        }
-
-        // 6. Refresh array STORES
-        refreshStoresList();
-
-        // 7. Reset selectedGlobalStore jika toko yang dihapus sedang dipilih
-        if (selectedGlobalStore === storeName) {
-          saveSelectedGlobalStore('all');
-          if (el('globalStore')) el('globalStore').value = 'all';
-        }
-
-        // 8. Perbarui tampilan
-        applyRoleUI();
+        // Perbarui UI seketika (0ms) lalu verifikasi ke Supabase; rollback otomatis jika database menolak
+        applyStoreDeletionLocally(storeName, storeId);
         renderProfiles({ force: true });
         renderStoresTable();
         renderStoreSummary(currentMonth());
         renderAll();
-        scheduleLocalSnapshotSave();
 
-        // 9. Bersihkan antrean offline lama untuk toko ini
+        if (triggerButton) setButtonBusy(triggerButton, true, 'Menghapus…');
         try {
-          const pendingOps = await queuedOperationsForCurrentUser();
-          for (const op of pendingOps) {
-            if (op.table === 'stores') {
-              const match = (op.rows || []).some(r => r.name === storeName || (storeId && r.id === storeId)) ||
-                            (op.filters || []).some(f => (f.column === 'name' && f.value === storeName) || (storeId && f.column === 'id' && f.value === storeId));
-              if (match) await durableDelete(DURABLE_PENDING_STORE, op.id);
+          // Bersihkan antrean offline lama untuk penambahan/penghapusan toko yang sama
+          try {
+            const pendingOps = await queuedOperationsForCurrentUser();
+            for (const op of pendingOps) {
+              const isSameStoreOp =
+                ((op.kind === 'add_store' || op.kind === 'delete_store') && (op.storeName === storeName || op.row?.name === storeName)) ||
+                (op.table === 'stores' && (
+                  (op.rows || []).some(r => r.name === storeName || r.name === `${DELETED_STORE_PREFIX}${storeName}` || (storeId && r.id === storeId)) ||
+                  (op.filters || []).some(f => (f.column === 'name' && (f.value === storeName || f.value === `${DELETED_STORE_PREFIX}${storeName}`)) || (storeId && f.column === 'id' && f.value === storeId))
+                ));
+              if (isSameStoreOp) await durableDelete(DURABLE_PENDING_STORE, op.id);
             }
-          }
-          await updatePendingSyncUI();
-        } catch (_) {}
+            await updatePendingSyncUI();
+          } catch (_) {}
 
-        // 10. Hapus dari Supabase via durableWrite (kirim batch delete by name & id agar tuntas)
-        try {
-          const steps = [
-            { kind: 'delete', table: 'stores', filters: [{ type: 'eq', column: 'name', value: storeName }] }
-          ];
-          if (storeId) {
-            steps.push({ kind: 'delete', table: 'stores', filters: [{ type: 'eq', column: 'id', value: storeId }] });
-          }
           const result = await durableWrite({
-            kind: 'batch',
-            steps,
+            kind: 'delete_store',
+            storeName,
+            storeId,
             label: `Hapus Toko ${storeName}`
           });
+          renderProfiles({ force: true });
+          renderStoresTable();
+          renderStoreSummary(currentMonth());
+          renderAll();
+          await saveLocalSnapshot();
           if (!result.queued) await settleAfterWrite();
-          toast(result.queued ? `Penghapusan toko "${storeName}" disimpan dan akan disinkronkan ke Supabase.` : `Toko "${storeName}" berhasil dihapus.`);
+          toast(result.queued ? `Penghapusan toko "${storeName}" disimpan dan akan disinkronkan ke Supabase.` : `Toko "${storeName}" berhasil dihapus & langsung tersinkronkan ke seluruh akun.`);
         } catch (err) {
+          unmarkStoreAsDeleted(storeName);
+          await loadCloudData(true).catch(() => {});
           showSyncError(err);
+        } finally {
+          if (triggerButton) setButtonBusy(triggerButton, false);
         }
       }
 
@@ -9215,7 +9521,7 @@ NOTIFY pgrst, 'reload schema';`;
         if (!deleteBtn) return;
         const storeName = deleteBtn.dataset.deleteStore;
         if (!storeName) return;
-        deleteStore(storeName);
+        deleteStore(storeName, deleteBtn);
       }
 
       function renderProfiles({ force = false } = {}) {
@@ -9286,6 +9592,7 @@ NOTIFY pgrst, 'reload schema';`;
         if (restored) {
           syncDeletedItemFromRealtime(table, { id, deleted_at: null });
           renderSafetyPanels();
+          broadcastCloudMutation({ kind: 'restore_soft_deleted', table, id });
           await loadCloudData(true);
         }
       }
@@ -9549,6 +9856,7 @@ NOTIFY pgrst, 'reload schema';`;
             await upsertInChunks('payroll_advances', (data.payrollAdvances || []).map(item => payrollAdvanceToRow({ ...item, id: item.id || uid() })));
             await upsertInChunks('payroll_monthly_payments', (data.payrollMonthlyPayments || []).map(item => payrollMonthlyPaymentToRow({ ...item, id: item.id || uid() })));
           }
+          broadcastCloudMutation({ kind: 'restore_backup' });
           await loadCloudData(true); toast('Backup berhasil di-import tanpa mengosongkan database.');
         } catch (error) { showSyncError(error); } finally { event.target.value = ''; el('loadingCover').hidden = true; }
       }
@@ -9584,7 +9892,7 @@ NOTIFY pgrst, 'reload schema';`;
   <script>
     if ('serviceWorker' in navigator && location.protocol !== 'file:') {
       window.addEventListener('load', () => {
-        navigator.serviceWorker.register('./sw.js?v=rekapan-bahan-v13').then((registration) => {
+        navigator.serviceWorker.register('./sw.js?v=rekapan-bahan-v14').then((registration) => {
           registration.update().catch(() => { });
         }).catch((error) => {
           console.warn('Service worker tidak dapat didaftarkan:', error);
